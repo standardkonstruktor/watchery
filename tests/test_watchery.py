@@ -256,3 +256,5 @@ def test_monitor_workflow_only_persists_stopped_sanitized_state() -> None:
     assert "hashFiles('.watchery-state/container-stopped')" in workflow
     assert "always() && hashFiles('.watchery-state/run-complete.json')" in workflow
     assert "watchery-state-${{ github.run_id }}-${{ github.run_attempt }}" in workflow
+    assert 'if [ "$value" = "true" ]; then' in workflow
+    assert "compose.actions.yaml:compose.browser.yaml" in workflow

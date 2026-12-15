@@ -81,7 +81,11 @@ jobs:
             python scripts/needs_browser.py --config config/watches.yml | tee "$RUN_STATE_DIR/browser-needed"
             value="$(cat "$RUN_STATE_DIR/browser-needed")"
             echo "value=$value" >> "$GITHUB_OUTPUT"
-            echo "COMPOSE_FILE=compose.actions.yaml" >> "$GITHUB_ENV"
+            if [ "$value" = "true" ]; then
+              echo "COMPOSE_FILE=compose.actions.yaml:compose.browser.yaml" >> "$GITHUB_ENV"
+            else
+              echo "COMPOSE_FILE=compose.actions.yaml" >> "$GITHUB_ENV"
+            fi
           fi
 
       - name: Start changedetection.io
