@@ -159,7 +159,7 @@ jobs:
 
       - name: Upload recoverable state artifact
         if: ${{ always() && hashFiles('.watchery-state/container-stopped') != '' && hashFiles('.watchery-state/datastore-sanitized') != '' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: watchery-state-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
