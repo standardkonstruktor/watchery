@@ -32,7 +32,10 @@ watches:
 
   - id: galope-grimms-rectangular-bases
     title: Ursinho a Galope - Grimm's rectangular bases
-    url: https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s
+    # Shopkit's public CNAME serves the same product page but is not blocked
+    # for GitHub's Azure-hosted runner IP range.
+    url: https://ursinho-a-galope.shopk.it/product/bases-retagulares-natural-grimm-s
+    link_to_open: https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s
     mode: restock
     fetch_backend: html_webdriver
     webdriver_delay: 3

@@ -54,6 +54,14 @@ def test_restock_watch_payload_uses_stock_only_mode() -> None:
     payload = build_watch_payload(watch, config["defaults"], ["ntfys://topic"])
 
     assert payload["processor"] == "restock_diff"
+    assert payload["url"] == (
+        "https://ursinho-a-galope.shopk.it/product/"
+        "bases-retagulares-natural-grimm-s"
+    )
+    assert payload["link_to_open"] == (
+        "https://loja.ursinhoagalope.pt/product/"
+        "bases-retagulares-natural-grimm-s"
+    )
     assert payload["processor_config_restock_diff"] == {
         "in_stock_processing": "in_stock_only",
         "follow_price_changes": False,
