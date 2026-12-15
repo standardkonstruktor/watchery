@@ -1,0 +1,12 @@
+.watchery-state/
+.env
+.env.*
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+coverage.xml
+htmlcov/
+.DS_Store

@@ -1,0 +1,39 @@
+name: Keep scheduled workflows active
+
+on:
+  schedule:
+    # A repository commit every 15 days prevents the 60-day inactivity limit
+    # from disabling scheduled workflows in a public repository.
+    - cron: "17 4 1,15 * *"
+      timezone: Europe/Dublin
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: watchery-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Record repository activity
+        run: |
+          mkdir -p .github
+          printf 'Last keepalive: %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" > .github/keepalive.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/keepalive.txt
+          if git diff --cached --quiet; then
+            echo "Keepalive is already current"
+            exit 0
+          fi
+          git commit -m "chore: keep scheduled workflows active"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"

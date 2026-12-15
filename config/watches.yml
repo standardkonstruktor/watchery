@@ -1,0 +1,48 @@
+version: 1
+
+defaults:
+  fetch_backend: html_requests
+  headers:
+    User-Agent: >-
+      Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36
+      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
+    Accept-Language: en-US,en;q=0.9
+  time_between_check:
+    weeks: 0
+    days: 0
+    hours: 0
+    minutes: 30
+    seconds: 0
+  notifications:
+    format: text
+    title: "Watchery: {{watch_title}} changed"
+    body: |-
+      {{diff|truncate(1000)}}
+
+      Open: {{watch_open_url}}
+
+watches:
+  - id: nailland-coming-soon
+    title: Nailland - Coming soon
+    url: https://nailland.hu/en/coming-soon
+    mode: text
+    fetch_backend: html_requests
+    include_filters:
+      - "#page-title, article.node-page .field-name-body .field-item"
+    trim_text_whitespace: true
+    remove_duplicate_lines: true
+
+  - id: galope-grimms-rectangular-bases
+    title: Ursinho a Galope - Grimm's rectangular bases
+    url: https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s
+    mode: restock
+    fetch_backend: html_requests
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}

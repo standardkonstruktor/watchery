@@ -1,0 +1,36 @@
+name: watchery
+
+services:
+  changedetection:
+    image: ghcr.io/dgtlmoon/changedetection.io:0.71.2
+    container_name: watchery-changedetection
+    hostname: changedetection
+    init: true
+    restart: "no"
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ./.watchery-state/datastore:/datastore
+    environment:
+      LISTEN_HOST: "0.0.0.0"
+      PORT: "5000"
+      TZ: Europe/Dublin
+      LC_ALL: en_US.UTF-8
+      LOGGER_LEVEL: INFO
+      FETCH_WORKERS: "2"
+      MINIMUM_SECONDS_RECHECK_TIME: "3"
+      NOTIFICATION_QUEUE_HANDLER: minimum
+      NOTIFICATION_LOG: "off"
+      LLM_FEATURES_DISABLED: "true"
+      DISABLE_VERSION_CHECK: "true"
+      HIDE_REFERER: "true"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=3)"
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 10s

@@ -1,0 +1,257 @@
+# Watchery
+
+A free, cloud-only website change and product restock monitor. It runs in
+GitHub Actions, so the PC does not need to be awake and no server or VPS has to
+be paid for.
+
+- **Engine:** [changedetection.io](https://changedetection.io/) `0.71.2`
+- **Runner:** GitHub-hosted Ubuntu runners
+- **Schedule:** every 30 minutes, 08:07–22:37, `Europe/Dublin`
+- **Mobile notifications:** Discord and [ntfy](https://ntfy.sh/)
+- **Cost:** $0 on a public repository with standard GitHub-hosted runners
+
+## How it works
+
+```text
+GitHub Actions (scheduled)
+  ├─ restore the previous changedetection.io datastore
+  ├─ pause restored watches so startup cannot miss a change
+  ├─ start changedetection.io
+  ├─ synchronize config/watches.yml through the REST API
+  ├─ attach Discord and ntfy destinations from GitHub Secrets
+  ├─ force a check of every watch and wait for completion
+  ├─ report changed watches and fetch errors
+  ├─ remove credentials from the saved state
+  └─ save the new datastore for the next run
+```
+
+The monitor is stateless from the runner's point of view: every run restores
+its comparison history from the Actions cache. If the cache is unavailable,
+the next successful check creates a fresh baseline instead of sending a false
+"everything changed" alert.
+
+## Current watches
+
+`config/watches.yml` is the source of truth.
+
+| Watch | Mode | Fetch | Purpose |
+|---|---|---|---|
+| [Nailland — Coming soon](https://nailland.hu/en/coming-soon) | Text diff | HTTP | Notices changes to collection and restock announcements |
+| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | HTTP | Alerts on an out-of-stock → in-stock transition |
+
+Both pages contain their meaningful content in the initial server response, so
+they do not need Chrome. The Nailland watch is restricted to the page heading
+and article body, which avoids login forms, carts, menus, footer content, and
+rotating Drupal values. The product page exposes its stock state in JSON-LD and
+Open Graph metadata, so the restock processor can read it directly.
+
+The first check establishes a baseline and does not notify. A later
+out-of-stock → in-stock transition on the product does notify.
+
+## One-time GitHub setup
+
+The repository is intended to be public so that standard hosted runners remain
+free and unlimited. The watched URLs are therefore visible; notification
+credentials remain encrypted GitHub Secrets.
+
+### 1. Create the Discord webhook
+
+1. In Discord, open **Server Settings → Integrations → Webhooks**.
+2. Create a webhook in a private alerts channel.
+3. Copy its complete URL. It looks like:
+
+   ```text
+   https://discord.com/api/webhooks/123456789012345678/AbCdEf...
+   ```
+
+Do not paste the webhook into `config/watches.yml` or a public issue.
+
+### 2. Choose and subscribe to an ntfy topic
+
+Install the ntfy Android app, choose **Add subscription → Enter topic**, and use
+a long random topic. A topic acts as a password: anyone who knows it can read
+and post to that channel.
+
+One way to generate a suitable topic in PowerShell is:
+
+```powershell
+$bytes = New-Object byte[] 24
+[Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+"watchery-" + [Convert]::ToHexString($bytes).ToLower()
+```
+
+Subscribe to that exact topic in the Android app before continuing.
+
+### 3. Add the two GitHub Actions secrets
+
+Use **Repository → Settings → Secrets and variables → Actions → New repository
+secret** twice:
+
+| Secret name | Value |
+|---|---|
+| `DISCORD_WEBHOOK_URL` | The complete Discord webhook URL |
+| `NTFY_TOPIC` | The random ntfy topic (not the full URL) |
+
+If GitHub CLI is installed, the equivalent interactive commands are:
+
+```bash
+gh secret set DISCORD_WEBHOOK_URL --repo standardkonstruktor/watchery
+gh secret set NTFY_TOPIC --repo standardkonstruktor/watchery
+```
+
+Paste each value when prompted. Do not use `--body` for these commands because
+that can leave a credential in shell history.
+
+## Run and test it
+
+1. Open **Actions → Monitor watches → Run workflow**.
+2. Enable **Send notification test through Discord and ntfy**.
+3. Run it.
+4. Confirm that one Discord message and one ntfy notification arrive.
+5. Confirm the job summary shows the two watches without errors.
+
+The scheduled run starts automatically at the next `07` or `37` minute between
+08:00 and 22:59 Dublin time. GitHub schedules are best-effort: a run can be
+delayed under heavy load and is occasionally dropped, so this is a monitoring
+service rather than a guaranteed real-time alarm.
+
+## Add or change a watch
+
+Edit `config/watches.yml`, commit it, and the next run synchronizes the file.
+The synchronizer creates missing watches, updates existing ones by URL, and
+removes watches that are no longer in the file.
+
+### Text page
+
+```yaml
+watches:
+  - id: example-news
+    title: Example news page
+    url: https://example.com/news
+    mode: text
+    fetch_backend: html_requests
+    include_filters:
+      - "main .article"
+    ignore_text:
+      - "Updated at .*"
+```
+
+### Product page
+
+```yaml
+  - id: example-product
+    title: Example product
+    url: https://example.com/product/widget
+    mode: restock
+    fetch_backend: html_requests
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+```
+
+`in_stock_only` is intentional: an in-stock → out-of-stock change does not
+send a restock alert, and a product that remains out of stock does not repeat
+notifications. Set `follow_price_changes: true` only when price alerts are also
+wanted.
+
+### Size, colour, and other variants
+
+For a product whose stock depends on a selected variant, use one watch per
+variant URL when the shop provides variant-specific URLs. If the same page
+reports aggregate stock for any variant, a normal restock watch is enough: it
+alerts when any offered version becomes available.
+
+For JavaScript-only variant selectors or cookie banners, switch to the browser
+fetcher and add browser steps:
+
+```yaml
+    fetch_backend: html_webdriver
+    browser_steps:
+      - operation: click
+        selector: "#size-medium"
+      - operation: click
+        selector: "#accept-cookies"
+```
+
+The workflow automatically starts the optional Chrome/Sockpuppetbrowser
+container when any watch uses `html_webdriver` or browser steps. The current
+two watches use the faster HTTP fetcher and do not start Chrome.
+
+## Public-repository limitations
+
+- The source code, workflow, watch URLs, and state artifacts are visible to
+  people who can access the repository.
+- Discord and ntfy credentials are injected only at runtime and are removed
+  before the datastore is cached or uploaded.
+- GitHub-hosted runner IP addresses can occasionally be blocked by a retailer.
+- A heavily protected shop may need a browser fetch, a different URL, or a
+  future proxy option.
+- The GitHub Actions scheduler can delay or drop a run.
+
+## Scheduled-workflow keepalive
+
+GitHub automatically disables scheduled workflows in a public repository after
+60 days without repository activity. `.github/workflows/keepalive.yml` commits
+a timestamp every 15 days, keeping the repository active and preventing that
+automatic disable. Dependabot also opens weekly dependency updates.
+
+If the **Monitor watches** schedule is ever disabled, re-enable it under
+**Actions → Monitor watches → Enable workflow** and check the keepalive job.
+
+## State and recovery
+
+- The primary state store is the GitHub Actions cache.
+- A sanitized backup is uploaded as a 14-day workflow artifact after each run.
+- Cache entries are immutable and keyed per run; the newest matching entry is
+  restored.
+- If both cache and artifact state are gone, the next run establishes a new
+  baseline. It does not send a false change alert.
+- To restore an artifact manually, download it, extract the `datastore`
+  directory into `.watchery-state/datastore`, and run the workflow manually.
+
+Credentials, the temporary API token, Flask session secret, and notification
+queue files are removed before state is saved.
+
+## Troubleshooting
+
+### The workflow says a notification secret is missing
+
+Add both repository secrets described above. Secrets are not inherited by
+workflows triggered from a fork, but the schedule on the main repository uses
+the repository's own secrets.
+
+### Discord receives nothing
+
+Confirm that the webhook still exists, that the complete webhook URL was used,
+and that the Discord channel permits webhook messages. Re-run with **Send
+notification test** enabled.
+
+### ntfy receives nothing
+
+Confirm that the Android app is subscribed to the exact topic, that the topic
+was stored without `https://ntfy.sh/`, and that the ntfy server is reachable
+from the GitHub runner.
+
+### A watch reports an error
+
+The run summary includes the HTTP/fetch error. Common causes are a temporary
+site outage, an anti-bot response, or a selector that no longer exists. A
+failed fetch does not replace the previous comparison baseline.
+
+### The schedule did not run
+
+Check **Actions** for delayed or disabled workflows, then verify the workflow
+is enabled and that the keepalive workflow has been running.
+
+## Repository layout
+
+```text
+.github/workflows/monitor.yml    Scheduled monitor and notification workflow
+.github/workflows/keepalive.yml  15-day repository activity heartbeat
+.github/workflows/ci.yml         Unit tests and Compose validation
+config/watches.yml               Versioned watch definitions
+compose.actions.yaml             changedetection.io service
+compose.browser.yaml             Optional Chrome/Sockpuppetbrowser overlay
+scripts/                         API synchronization, checks, reporting, sanitizing
+tests/                           Unit tests for configuration and secret handling
+```

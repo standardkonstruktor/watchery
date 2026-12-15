@@ -1,0 +1,183 @@
+name: Monitor watches
+
+on:
+  schedule:
+    # 08:07 through 22:37 Europe/Dublin, every 30 minutes.
+    # GitHub recommends avoiding minute 0 because scheduled jobs are busiest then.
+    - cron: "7,37 8-22 * * *"
+      timezone: Europe/Dublin
+  workflow_dispatch:
+    inputs:
+      test_notifications:
+        description: Send a test message through Discord and ntfy
+        required: false
+        default: false
+        type: boolean
+      force_browser:
+        description: Start the optional Chrome/Sockpuppetbrowser service
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: watchery-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    name: Check and notify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DATASTORE_DIR: ${{ github.workspace }}/.watchery-state/datastore
+      RUN_STATE_DIR: ${{ github.workspace }}/.watchery-state
+      CDIO_API_BASE: http://127.0.0.1:5000/api/v1
+      REQUIRE_NOTIFICATIONS: "true"
+      CHECK_TIMEOUT_SECONDS: "600"
+      NOTIFICATION_SETTLE_SECONDS: "65"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python dependencies
+        run: python -m pip install --requirement requirements.txt
+
+      - name: Restore changedetection.io state
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: .watchery-state/datastore
+          key: changedetection-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            changedetection-state-
+
+      - name: Pause restored watches before startup
+        run: |
+          mkdir -p "$DATASTORE_DIR" "$RUN_STATE_DIR"
+          python scripts/prepare_datastore.py --datastore "$DATASTORE_DIR"
+
+      - name: Select fetcher services
+        id: fetcher
+        env:
+          FORCE_BROWSER: ${{ inputs.force_browser }}
+        run: |
+          if [ "$FORCE_BROWSER" = "true" ]; then
+            echo "value=true" >> "$GITHUB_OUTPUT"
+            echo "COMPOSE_FILE=compose.actions.yaml:compose.browser.yaml" >> "$GITHUB_ENV"
+          else
+            python scripts/needs_browser.py --config config/watches.yml | tee "$RUN_STATE_DIR/browser-needed"
+            value="$(cat "$RUN_STATE_DIR/browser-needed")"
+            echo "value=$value" >> "$GITHUB_OUTPUT"
+            echo "COMPOSE_FILE=compose.actions.yaml" >> "$GITHUB_ENV"
+          fi
+
+      - name: Start changedetection.io
+        run: docker compose up -d
+
+      - name: Wait for changedetection.io
+        run: |
+          for _ in $(seq 1 60); do
+            if curl --fail --silent --show-error http://127.0.0.1:5000/ >/dev/null; then
+              echo "changedetection.io is ready"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "changedetection.io did not become ready" >&2
+          docker compose logs --tail=200 >&2
+          exit 1
+
+      - name: Synchronize watches and notification destinations
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python scripts/sync_watches.py \
+            --config config/watches.yml \
+            --datastore "$DATASTORE_DIR" \
+            --state "$RUN_STATE_DIR/run-state.json"
+
+      - name: Send notification test
+        id: notification_test
+        if: ${{ inputs.test_notifications == true }}
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python scripts/send_notifications.py --test
+
+      - name: Run checks and wait for completion
+        run: |
+          python scripts/wait_for_checks.py \
+            --state "$RUN_STATE_DIR/run-state.json" \
+            --report "$RUN_STATE_DIR/run-report.json"
+
+      - name: Notify about monitor errors
+        if: always()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python scripts/send_notifications.py --report "$RUN_STATE_DIR/run-report.json"
+
+      - name: Stop changedetection.io
+        if: always()
+        run: |
+          docker compose down --remove-orphans
+          if [ -n "$(docker compose ps -q)" ]; then
+            echo "changedetection.io is still running; refusing to persist its state" >&2
+            exit 1
+          fi
+          printf 'stopped\n' > "$RUN_STATE_DIR/container-stopped"
+
+      - name: Remove credentials from persisted state
+        if: always()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+        run: |
+          python scripts/sanitize_datastore.py --datastore "$DATASTORE_DIR"
+
+      - name: Save changedetection.io state
+        if: ${{ always() && hashFiles('.watchery-state/run-complete.json') != '' && hashFiles('.watchery-state/container-stopped') != '' && hashFiles('.watchery-state/datastore-sanitized') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .watchery-state/datastore
+          key: changedetection-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload recoverable state artifact
+        if: ${{ always() && hashFiles('.watchery-state/container-stopped') != '' && hashFiles('.watchery-state/datastore-sanitized') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchery-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .watchery-state/datastore
+            .watchery-state/run-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+          include-hidden-files: true
+
+      - name: Mark failed monitor checks
+        if: always()
+        run: |
+          if [ -f "$RUN_STATE_DIR/run-report.json" ]; then
+            python scripts/assert_report.py --report "$RUN_STATE_DIR/run-report.json"
+          fi
+
+      - name: Mark failed notification test
+        if: ${{ always() && steps.notification_test.outcome == 'failure' }}
+        run: |
+          echo "The Discord/ntfy notification test failed" >&2
+          exit 1

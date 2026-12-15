@@ -1,0 +1,257 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import wait_for_checks as wait_for_checks_module  # noqa: E402
+from needs_browser import needs_browser  # noqa: E402
+from prepare_datastore import prepare_datastore  # noqa: E402
+from sanitize_datastore import sanitize_and_mark, scrub_value  # noqa: E402
+from wait_for_checks import wait_for_checks  # noqa: E402
+from watchery_common import (  # noqa: E402
+    ConfigError,
+    NotificationConfigError,
+    build_watch_payload,
+    load_watch_config,
+    notification_urls_from_env,
+)
+
+
+def test_repository_configuration_is_valid() -> None:
+    config = load_watch_config(ROOT / "config" / "watches.yml")
+    assert len(config["watches"]) == 2
+    assert {watch["mode"] for watch in config["watches"]} == {"text", "restock"}
+
+
+def test_text_watch_payload_uses_content_filter() -> None:
+    config = load_watch_config(ROOT / "config" / "watches.yml")
+    watch = next(
+        item for item in config["watches"] if item["id"] == "nailland-coming-soon"
+    )
+    payload = build_watch_payload(watch, config["defaults"], ["discord://id/token"])
+
+    assert payload["processor"] == "text_json_diff"
+    assert payload["include_filters"] == [
+        "#page-title, article.node-page .field-name-body .field-item"
+    ]
+    assert payload["notification_urls"] == ["discord://id/token"]
+    assert payload["paused"] is False
+
+
+def test_restock_watch_payload_uses_stock_only_mode() -> None:
+    config = load_watch_config(ROOT / "config" / "watches.yml")
+    watch = next(
+        item
+        for item in config["watches"]
+        if item["id"] == "galope-grimms-rectangular-bases"
+    )
+    payload = build_watch_payload(watch, config["defaults"], ["ntfys://topic"])
+
+    assert payload["processor"] == "restock_diff"
+    assert payload["processor_config_restock_diff"] == {
+        "in_stock_processing": "in_stock_only",
+        "follow_price_changes": False,
+    }
+    assert "Open: {{watch_open_url}}" in payload["notification_body"]
+
+
+def test_notification_urls_are_built_from_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL",
+        "https://discord.com/api/webhooks/123456789/secret-token_ABC?thread_id=42",
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "watchery-private_topic")
+
+    urls, sensitive_values = notification_urls_from_env()
+
+    assert urls[0] == "discord://123456789/secret-token_ABC?thread=42"
+    assert urls[1].startswith("ntfys://watchery-private_topic?priority=high")
+    assert "watchery-private_topic" in sensitive_values
+    assert "secret-token_ABC" in sensitive_values
+
+
+def test_invalid_ntfy_topic_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/123/token"
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "not a valid topic")
+
+    with pytest.raises(NotificationConfigError):
+        notification_urls_from_env()
+
+
+def test_scrubber_removes_runtime_secrets() -> None:
+    source = {
+        "notification_urls": ["discord://id/token"],
+        "nested": {"api_access_token": "token", "safe": "value"},
+        "list": [{"notification_errors_urls": ["ntfys://topic"]}],
+    }
+
+    result = scrub_value(source)
+
+    assert result["notification_urls"] == []
+    assert result["nested"]["api_access_token"] == ""
+    assert result["nested"]["safe"] == "value"
+    assert result["list"][0]["notification_errors_urls"] == []
+
+
+def test_duplicate_urls_are_rejected(tmp_path: Path) -> None:
+    config_file = tmp_path / "watches.yml"
+    config_file.write_text(
+        """version: 1
+watches:
+  - id: one
+    url: https://example.com
+  - id: two
+    url: https://example.com
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="Duplicate watch URL"):
+        load_watch_config(config_file)
+
+
+def test_current_watches_do_not_need_browser() -> None:
+    assert needs_browser(ROOT / "config" / "watches.yml") is False
+
+
+def test_default_browser_backend_starts_browser_service(tmp_path: Path) -> None:
+    config_file = tmp_path / "watches.yml"
+    config_file.write_text(
+        """version: 1
+defaults:
+  fetch_backend: html_webdriver
+watches:
+  - id: browser-watch
+    url: https://example.com
+""",
+        encoding="utf-8",
+    )
+
+    assert needs_browser(config_file) is True
+
+
+def test_prepare_datastore_pauses_restored_watches(tmp_path: Path) -> None:
+    import json
+
+    datastore = tmp_path / "datastore"
+    watch_dir = datastore / "watch-id"
+    watch_dir.mkdir(parents=True)
+    (watch_dir / "watch.json").write_text(
+        json.dumps({"paused": False, "notification_urls": ["discord://id/token"]}),
+        encoding="utf-8",
+    )
+    (datastore / "changedetection.json").write_text(
+        json.dumps(
+            {
+                "settings": {
+                    "application": {
+                        "all_paused": True,
+                        "all_muted": True,
+                        "notification_urls": ["discord://id/token"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    queue_dir = datastore / "notifications"
+    queue_dir.mkdir()
+    (queue_dir / "pending.json").write_text("credential", encoding="utf-8")
+
+    paused_count, settings_updated = prepare_datastore(datastore)
+
+    assert paused_count == 1
+    assert settings_updated is True
+    watch = json.loads((watch_dir / "watch.json").read_text(encoding="utf-8"))
+    assert watch["paused"] is True
+    assert watch["notification_urls"] == []
+    assert not queue_dir.exists()
+    settings = json.loads(
+        (datastore / "changedetection.json").read_text(encoding="utf-8")
+    )
+    application = settings["settings"]["application"]
+    assert application["all_paused"] is False
+    assert application["all_muted"] is False
+    assert application["notification_urls"] == []
+
+
+def test_wait_report_includes_notification_delivery_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeApi:
+        def get(self, path: str, **_kwargs: object) -> dict[str, object]:
+            if path == "watch":
+                return {"status": "OK"}
+            if path == "systeminfo":
+                return {"checking_now": [], "queue_size": 0}
+            if path == "watch/watch-id":
+                return {
+                    "check_count": 1,
+                    "last_changed": 123,
+                    "last_error": False,
+                    "last_notification_error": "Discord delivery failed",
+                }
+            raise AssertionError(f"Unexpected API path: {path}")
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(
+        wait_for_checks_module.time, "sleep", lambda seconds: sleeps.append(seconds)
+    )
+    state = {
+        "watches": {
+            "watch-id": {
+                "check_count_before": 0,
+                "last_changed_before": 0,
+                "title": "Example watch",
+                "url": "https://example.com",
+                "mode": "text",
+            }
+        }
+    }
+
+    report = wait_for_checks(FakeApi(), state, timeout_seconds=30, settle_seconds=5)
+
+    assert sleeps == [5]
+    assert report["changed_count"] == 1
+    assert report["error_count"] == 1
+    assert report["watches"][0]["notification_error"] == "Discord delivery failed"
+    assert "notification: Discord delivery failed" in report["watches"][0]["error"]
+
+
+def test_sanitizer_marker_is_not_created_when_a_secret_remains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL",
+        "https://discord.com/api/webhooks/123456789/secret-token_ABC",
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "watchery-private_topic")
+    datastore = tmp_path / "datastore"
+    datastore.mkdir()
+    (datastore / "residual.bin").write_bytes(b"discord secret-token_ABC")
+    marker = tmp_path / "datastore-sanitized"
+
+    with pytest.raises(RuntimeError, match="runtime credential"):
+        sanitize_and_mark(datastore, marker)
+
+    assert not marker.exists()
+
+
+def test_monitor_workflow_only_persists_stopped_sanitized_state() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "monitor.yml").read_text(
+        encoding="utf-8"
+    )
+
+    assert "container-stopped" in workflow
+    assert "hashFiles('.watchery-state/container-stopped')" in workflow
+    assert "always() && hashFiles('.watchery-state/run-complete.json')" in workflow
+    assert "watchery-state-${{ github.run_id }}-${{ github.run_attempt }}" in workflow

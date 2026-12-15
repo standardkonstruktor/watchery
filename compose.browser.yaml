@@ -1,0 +1,23 @@
+services:
+  changedetection:
+    environment:
+      PLAYWRIGHT_DRIVER_URL: ws://browser-sockpuppet-chrome:3000
+      PLAYWRIGHT_BYPASS_CSP: "false"
+    depends_on:
+      browser-sockpuppet-chrome:
+        condition: service_started
+
+  browser-sockpuppet-chrome:
+    image: dgtlmoon/sockpuppetbrowser:0.0.5
+    container_name: watchery-browser
+    hostname: browser-sockpuppet-chrome
+    init: true
+    restart: "no"
+    cap_add:
+      - SYS_ADMIN
+    shm_size: 1gb
+    environment:
+      SCREEN_WIDTH: "1920"
+      SCREEN_HEIGHT: "1024"
+      SCREEN_DEPTH: "16"
+      MAX_CONCURRENT_CHROME_PROCESSES: "2"
