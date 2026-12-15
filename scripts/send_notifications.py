@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -65,13 +67,29 @@ def _ntfy_topic(raw_value: str) -> str:
     return topic
 
 
-def _send_discord(raw_webhook: str, title: str, message: str, url: str | None) -> None:
+def topic_fingerprint(topic: str) -> str:
+    """Return a short, non-reversible identifier for a notification topic."""
+    return hashlib.sha256(topic.encode("utf-8")).hexdigest()[:10]
+
+
+def _response_json(response: Any) -> dict[str, Any]:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _send_discord(
+    raw_webhook: str, title: str, message: str, url: str | None
+) -> dict[str, Any]:
     content = f"**{title}**\n{message}"
     if url:
         content += f"\n{url}"
     content = content[:1900]
     response = requests.post(
         _discord_http_url(raw_webhook),
+        params={"wait": "true"},
         json={"content": content},
         timeout=30,
     )
@@ -79,9 +97,12 @@ def _send_discord(raw_webhook: str, title: str, message: str, url: str | None) -
         raise WatcheryError(
             f"Discord returned HTTP {response.status_code}: {response.text[:300]}"
         )
+    return _response_json(response)
 
 
-def _send_ntfy(raw_topic: str, title: str, message: str, url: str | None) -> None:
+def _send_ntfy(
+    raw_topic: str, title: str, message: str, url: str | None
+) -> dict[str, Any]:
     topic = _ntfy_topic(raw_topic)
     payload: dict[str, object] = {
         "topic": topic,
@@ -97,6 +118,7 @@ def _send_ntfy(raw_topic: str, title: str, message: str, url: str | None) -> Non
         raise WatcheryError(
             f"ntfy returned HTTP {response.status_code}: {response.text[:300]}"
         )
+    return _response_json(response)
 
 
 def send_both(title: str, message: str, url: str | None = None) -> None:
@@ -122,8 +144,36 @@ def send_both(title: str, message: str, url: str | None = None) -> None:
         ("ntfy", lambda: _send_ntfy(ntfy_raw, title, message, url)),
     ):
         try:
-            sender()
-            print(f"Sent {name} notification")
+            details = sender()
+            if name == "Discord":
+                message_id = details.get("id")
+                channel_id = details.get("channel_id")
+                if not message_id or not channel_id:
+                    raise WatcheryError(
+                        "Discord accepted the request but returned no message "
+                        "details"
+                    )
+                guild_id = details.get("guild_id") or "@me"
+                print(
+                    "Sent Discord notification "
+                    f"(message_id={message_id}, channel_id={channel_id}, "
+                    f"guild_id={guild_id})\n"
+                    "Open it at "
+                    f"https://discord.com/channels/{guild_id}/{channel_id}/"
+                    f"{message_id}"
+                )
+            else:
+                message_id = details.get("id")
+                if not message_id:
+                    raise WatcheryError(
+                        "ntfy accepted the request but returned no message id"
+                    )
+                topic = _ntfy_topic(ntfy_raw)
+                print(
+                    f"Sent ntfy notification (message_id={message_id}, "
+                    f"topic_fingerprint={topic_fingerprint(topic)}, "
+                    f"topic_length={len(topic)})"
+                )
         except Exception as exc:  # Both channels must be attempted.
             failures.append(f"{name}: {redact_text(str(exc), sensitive_values)}")
     if failures:

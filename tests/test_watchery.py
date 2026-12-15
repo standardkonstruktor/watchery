@@ -9,6 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import send_notifications as send_notifications_module  # noqa: E402
 import stock_proxy as stock_proxy_module  # noqa: E402
 import wait_for_checks as wait_for_checks_module  # noqa: E402
 from needs_browser import needs_browser  # noqa: E402
@@ -24,6 +25,7 @@ from wait_for_checks import wait_for_checks  # noqa: E402
 from watchery_common import (  # noqa: E402
     ConfigError,
     NotificationConfigError,
+    WatcheryError,
     build_watch_payload,
     load_watch_config,
     notification_urls_from_env,
@@ -388,6 +390,65 @@ def test_invalid_ntfy_topic_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None
 
     with pytest.raises(NotificationConfigError):
         notification_urls_from_env()
+
+
+class _DeliveryResponse:
+    def __init__(self, payload: dict[str, object]) -> None:
+        self._payload = payload
+        self.ok = True
+        self.status_code = 200
+        self.text = json.dumps(payload)
+
+    def json(self) -> dict[str, object]:
+        return self._payload
+
+
+def test_notification_test_reports_where_messages_went(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/123/token"
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "watchery-topic")
+    calls: list[tuple[str, dict[str, object]]] = []
+
+    def fake_post(url: str, **kwargs: object) -> _DeliveryResponse:
+        calls.append((url, kwargs))
+        if url.startswith("https://discord.com/"):
+            return _DeliveryResponse(
+                {"id": "message-1", "channel_id": "channel-1", "guild_id": "guild-1"}
+            )
+        return _DeliveryResponse({"id": "ntfy-1"})
+
+    monkeypatch.setattr(send_notifications_module.requests, "post", fake_post)
+
+    send_notifications_module.send_both("Watchery test", "Hello")
+
+    assert calls[0][1]["params"] == {"wait": "true"}
+    output = capsys.readouterr().out
+    assert (
+        "https://discord.com/channels/guild-1/channel-1/message-1" in output
+    )
+    fingerprint = send_notifications_module.topic_fingerprint("watchery-topic")
+    assert f"topic_fingerprint={fingerprint}" in output
+    assert "watchery-topic" not in output
+
+
+def test_notification_test_fails_without_delivery_identifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/123/token"
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "watchery-topic")
+    monkeypatch.setattr(
+        send_notifications_module.requests,
+        "post",
+        lambda url, **kwargs: _DeliveryResponse({}),
+    )
+
+    with pytest.raises(WatcheryError, match="returned no"):
+        send_notifications_module.send_both("Watchery test", "Hello")
 
 
 def test_scrubber_removes_runtime_secrets() -> None:
