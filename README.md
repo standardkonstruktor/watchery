@@ -95,10 +95,12 @@ $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 $bytes = New-Object byte[] 24
 $rng.GetBytes($bytes)
 $rng.Dispose()
-"watchery-" + [System.BitConverter]::ToString($bytes).Replace("-", "").ToLower()
+$topic = "watchery-" + [System.BitConverter]::ToString($bytes).Replace("-", "").ToLower()
+$topic
 ```
 
-Subscribe to that exact topic in the Android app before continuing.
+Subscribe to that exact topic in the Android app before continuing. Keep this
+PowerShell session open so the `$topic` variable is available for the next step.
 
 ### 3. Add the two GitHub Actions secrets
 
@@ -110,15 +112,23 @@ secret** twice:
 | `DISCORD_WEBHOOK_URL` | The complete Discord webhook URL |
 | `NTFY_TOPIC` | The random ntfy topic (not the full URL) |
 
-If GitHub CLI is installed, the equivalent interactive commands are:
+If GitHub CLI is installed, set the Discord webhook interactively:
 
-```bash
+```powershell
 gh secret set DISCORD_WEBHOOK_URL --repo standardkonstruktor/watchery
-gh secret set NTFY_TOPIC --repo standardkonstruktor/watchery
 ```
 
-Paste each value when prompted. Do not use `--body` for these commands because
-that can leave a credential in shell history.
+Paste the webhook when prompted. Then, in the same PowerShell session where
+`$topic` was generated, store the ntfy topic and remove the variable:
+
+```powershell
+gh secret set NTFY_TOPIC --repo standardkonstruktor/watchery --body $topic
+Remove-Variable topic
+```
+
+`--body $topic` passes the value through the variable, so PowerShell history
+contains only `$topic`, not the secret itself. Never use `--body` with the
+literal webhook or topic value.
 
 ## Run and test it
 
