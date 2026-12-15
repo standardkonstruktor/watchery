@@ -6,12 +6,6 @@ updates:
       interval: weekly
     commit-message:
       prefix: "ci"
-  - package-ecosystem: docker
-    directory: "/"
-    schedule:
-      interval: weekly
-    commit-message:
-      prefix: "docker"
   - package-ecosystem: pip
     directory: "/"
     schedule:
