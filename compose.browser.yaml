@@ -1,9 +1,7 @@
 services:
   changedetection:
     environment:
-      # The shop's server occasionally violates HTTP/2 framing, which Chrome
-      # reports as ERR_HTTP2_PROTOCOL_ERROR. Force HTTP/1.1 for both watches.
-      PLAYWRIGHT_DRIVER_URL: ws://browser-sockpuppet-chrome:3000/?--disable-http2=true
+      PLAYWRIGHT_DRIVER_URL: ws://browser-sockpuppet-chrome:3000
       PLAYWRIGHT_BYPASS_CSP: "false"
     depends_on:
       browser-sockpuppet-chrome:

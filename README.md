@@ -37,15 +37,15 @@ the next successful check creates a fresh baseline instead of sending a false
 | Watch | Mode | Fetch | Purpose |
 |---|---|---|---|
 | [Nailland — Coming soon](https://nailland.hu/en/coming-soon) | Text diff | Browser | Notices changes to collection and restock announcements |
-| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | Browser | Alerts on an out-of-stock → in-stock transition |
+| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | HTTP | Alerts on an out-of-stock → in-stock transition |
 
-Both pages contain their meaningful content in the initial server response. A
-Chrome service runs inside GitHub Actions for the checks because the retailers
-can block ordinary requests from GitHub-hosted runner IP addresses. The
-Nailland watch is restricted to the page heading and article body, which
-avoids login forms, carts, menus, footer content, and rotating Drupal values.
-The product watch uses the shop's public Shopkit CNAME because its canonical
-hostname is blocked from GitHub's Azure-hosted runners; `link_to_open` keeps
+Both pages contain their meaningful content in the initial server response.
+Nailland blocks ordinary requests from GitHub-hosted runner IP addresses, so
+its watch uses a Chrome service inside GitHub Actions and is restricted to the
+page heading and article body. This avoids login forms, carts, menus, footer
+content, and rotating Drupal values. The product watch uses the shop's public
+Shopkit CNAME with the canonical `Host` header because the canonical hostname
+has an HTTP/2 failure on GitHub's Azure-hosted runners; `link_to_open` keeps
 the notification link on the original product page. The product page exposes
 its stock state in JSON-LD and Open Graph metadata, so the restock processor
 can read it directly.
