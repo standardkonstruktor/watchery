@@ -110,8 +110,9 @@ jobs:
           fi
 
           if ! curl --fail --silent --show-error \
-            --retry 3 \
+            --retry 1 \
             --retry-all-errors \
+            --max-time 240 \
             http://127.0.0.1:5055/product/bases-retagulares-natural-grimm-s \
             > "$RUN_STATE_DIR/stock-probe.html"; then
             cat "$RUN_STATE_DIR/stock-proxy.log" >&2

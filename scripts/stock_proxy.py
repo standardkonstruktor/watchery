@@ -18,7 +18,10 @@ from urllib.request import Request, urlopen
 
 DEFAULT_SHOP_ORIGIN = "https://ursinho-a-galope.shopk.it"
 DEFAULT_CANONICAL_HOST = "loja.ursinhoagalope.pt"
+CORS_DEV_ORIGIN = "https://proxy.cors.dev/"
+FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
 JINA_READER_ORIGIN = "https://r.jina.ai/"
+MAX_UPSTREAM_BYTES = 2 * 1024 * 1024
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -56,6 +59,18 @@ def _normalise_availability(raw_value: str) -> str:
     value = re.sub(r"[-_]", " ", raw_value.strip().lower())
     value = re.sub(r"\s+", " ", value)
 
+    # Negative phrases must be checked first. "unavailable" and "not in
+    # stock" otherwise contain the positive substring "available" or
+    # "in stock" and could create a false restock alert.
+    out_of_stock_markers = (
+        "out of stock",
+        "unavailable",
+        "not available",
+        "not in stock",
+        "sem stock",
+        "esgotado",
+        "sold out",
+    )
     in_stock_markers = (
         "in stock",
         "available",
@@ -64,19 +79,11 @@ def _normalise_availability(raw_value: str) -> str:
         "pre order",
         "preorder",
     )
-    out_of_stock_markers = (
-        "out of stock",
-        "unavailable",
-        "not available",
-        "sem stock",
-        "esgotado",
-        "sold out",
-    )
 
-    if any(marker in value for marker in in_stock_markers):
-        return "in_stock"
     if any(marker in value for marker in out_of_stock_markers):
         return "out_of_stock"
+    if any(marker in value for marker in in_stock_markers):
+        return "in_stock"
     raise StockProxyError(f"Unrecognised availability value: {raw_value!r}")
 
 
@@ -92,26 +99,42 @@ def _parse_price(raw_value: str) -> float:
         raise StockProxyError(f"Invalid price value: {raw_value!r}") from exc
 
 
-def parse_search_feed(markdown: str) -> ProductMetadata:
+def _product_handle(product_url: str) -> str:
+    path = urlparse(product_url).path.rstrip("/")
+    return unquote(path.rsplit("/", 1)[-1]).lower()
+
+
+def parse_search_feed(
+    markdown: str, expected_handle: str | None = None
+) -> ProductMetadata:
     """Extract the first product's price and availability from Shopkit's feed."""
     product_match = PRODUCT_PATTERN.search(markdown)
-    availability_match = AVAILABILITY_PATTERN.search(markdown)
-    price_match = PRICE_PATTERN.search(markdown)
-
     if not product_match:
         raise StockProxyError("The upstream feed did not contain a product")
+
+    next_product_match = PRODUCT_PATTERN.search(markdown, product_match.end())
+    product_end = next_product_match.start() if next_product_match else len(markdown)
+    product_block = markdown[product_match.start() : product_end]
+    availability_match = AVAILABILITY_PATTERN.search(product_block)
+    price_match = PRICE_PATTERN.search(product_block)
+
     if not availability_match:
         raise StockProxyError("The upstream feed did not contain availability")
     if not price_match:
         raise StockProxyError("The upstream feed did not contain a price")
 
-    return ProductMetadata(
+    metadata = ProductMetadata(
         name=product_match.group("name").strip(),
         url=product_match.group("url").strip(),
         price=_parse_price(price_match.group("price")),
         currency="EUR",
         availability=_normalise_availability(availability_match.group("availability")),
     )
+    if expected_handle is not None and _product_handle(metadata.url) != (
+        expected_handle.lower()
+    ):
+        raise StockProxyError("The upstream feed returned a different product")
+    return metadata
 
 
 def render_product_html(metadata: ProductMetadata) -> str:
@@ -136,7 +159,12 @@ def render_product_html(metadata: ProductMetadata) -> str:
             "itemCondition": "https://schema.org/NewCondition",
         },
     }
-    structured_data = json.dumps(product, ensure_ascii=False)
+    structured_data = (
+        json.dumps(product, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+    )
     title = html.escape(metadata.name)
     product_url = html.escape(metadata.url, quote=True)
     price = f"{metadata.price:.2f}"
@@ -165,18 +193,29 @@ def render_product_html(metadata: ProductMetadata) -> str:
 
 
 def _fetch_text(request: Request, timeout: int, attempts: int = 3) -> str:
-    """Fetch a text response, retrying transient network failures."""
+    """Fetch a text response, retrying only transient network failures."""
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
             with urlopen(request, timeout=timeout) as response:
-                body = response.read().decode("utf-8")
+                raw_body = response.read(MAX_UPSTREAM_BYTES + 1)
+            if len(raw_body) > MAX_UPSTREAM_BYTES:
+                raise StockProxyError("The upstream feed response was too large")
+            body = raw_body.decode("utf-8")
             if response.status != 200:
                 raise StockProxyError(
                     f"The upstream feed returned HTTP {response.status}"
                 )
             return body
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+        except HTTPError as exc:
+            last_error = exc
+            # Authentication, rate-limit, and client errors will not improve
+            # by retrying. Only retry a server-side failure.
+            if exc.code < 500 or exc.code >= 600:
+                break
+            if attempt < attempts - 1:
+                time.sleep(attempt + 1)
+        except (URLError, TimeoutError, OSError, UnicodeError) as exc:
             last_error = exc
             if attempt < attempts - 1:
                 time.sleep(attempt + 1)
@@ -186,30 +225,65 @@ def _fetch_text(request: Request, timeout: int, attempts: int = 3) -> str:
     ) from last_error
 
 
-def _direct_search_request(
-    shop_origin: str,
-    handle: str,
-    canonical_host: str,
-) -> Request:
-    url = f"{shop_origin.rstrip('/')}/.well-known/search?q={quote(handle)}"
+def _search_target(shop_origin: str, handle: str, cache_bust: str) -> str:
+    """Build a unique feed URL so an intermediary cannot serve stale stock."""
+    return (
+        f"{shop_origin.rstrip('/')}/.well-known/search?"
+        f"q={quote(handle)}&_watchery={quote(cache_bust)}"
+    )
+
+
+def _direct_search_request(target: str, canonical_host: str) -> Request:
     return Request(
-        url,
+        target,
         headers={
             # Shopkit otherwise redirects to the canonical store hostname, which
-            # is unreliable from GitHub's Azure-hosted runners. The Host header
-            # keeps the request on Shopkit's working alias while routing it to
-            # the correct store.
+            # is unreliable from GitHub-hosted runners. The Host header keeps
+            # the request on Shopkit's working alias while routing it to the
+            # correct store.
             "Host": canonical_host,
             "X-Forwarded-Proto": "https",
             "User-Agent": USER_AGENT,
             "Accept": "text/markdown",
             "Accept-Language": "en-US,en;q=0.9",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
         },
     )
 
 
-def _jina_search_request(shop_origin: str, handle: str) -> Request:
-    target = f"{shop_origin.rstrip('/')}/.well-known/search?q={quote(handle)}"
+def _cors_dev_search_request(target: str) -> Request:
+    return Request(
+        f"{CORS_DEV_ORIGIN}{target}",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/markdown",
+        },
+    )
+
+
+def _firecrawl_search_request(target: str) -> Request:
+    body = json.dumps(
+        {
+            "url": target,
+            "formats": ["markdown"],
+            # Force a live retrieval instead of using Firecrawl's two-day cache.
+            "maxAge": 0,
+            "storeInCache": False,
+        }
+    ).encode("utf-8")
+    return Request(
+        FIRECRAWL_SCRAPE_URL,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+    )
+
+
+def _jina_search_request(target: str) -> Request:
     return Request(
         f"{JINA_READER_ORIGIN}{target}",
         headers={
@@ -222,30 +296,105 @@ def _jina_search_request(shop_origin: str, handle: str) -> Request:
     )
 
 
+def _fetch_firecrawl_markdown(request: Request, timeout: int) -> str:
+    response = _fetch_text(request, timeout, attempts=1)
+    try:
+        payload = json.loads(response)
+    except json.JSONDecodeError as exc:
+        raise StockProxyError("Firecrawl returned invalid JSON") from exc
+
+    if not isinstance(payload, dict):
+        raise StockProxyError("Firecrawl returned an invalid response")
+    if payload.get("success") is not True:
+        error = str(payload.get("error") or "scrape failed")
+        raise StockProxyError(f"Firecrawl scrape failed: {error[:300]}")
+
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise StockProxyError("Firecrawl returned no scrape data")
+    metadata = data.get("metadata")
+    if not isinstance(metadata, dict):
+        raise StockProxyError("Firecrawl returned no scrape metadata")
+    if metadata.get("cacheState") == "hit":
+        raise StockProxyError("Firecrawl returned a cached scrape")
+    try:
+        target_status = int(metadata.get("statusCode") or 0)
+    except (TypeError, ValueError) as exc:
+        raise StockProxyError("Firecrawl returned an invalid target status") from exc
+    if target_status != 200:
+        raise StockProxyError(
+            f"Firecrawl target returned HTTP {target_status or 'unknown'}"
+        )
+
+    markdown = data.get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        raise StockProxyError("Firecrawl returned no markdown")
+    return markdown
+
+
 def fetch_search_feed(
     shop_origin: str,
     handle: str,
     timeout: int = 30,
     canonical_host: str = DEFAULT_CANONICAL_HOST,
 ) -> str:
-    """Fetch Shopkit's product search feed directly or through Jina Reader."""
+    """Fetch a fresh Shopkit feed through independent network routes."""
     if not HANDLE_PATTERN.fullmatch(handle):
         raise StockProxyError("Invalid product handle")
 
-    requests_to_try = (
-        _direct_search_request(shop_origin, handle, canonical_host),
-        _jina_search_request(shop_origin, handle),
+    # The same unique token is used for all routes in this attempt. It prevents
+    # Shopkit or a reader/proxy from returning an older stock transition from
+    # its cache, while the public product handle remains the only meaningful
+    # query parameter.
+    target = _search_target(shop_origin, handle, str(time.time_ns()))
+    providers = (
+        (
+            "Shopkit",
+            lambda: _fetch_text(
+                _direct_search_request(target, canonical_host),
+                timeout,
+                attempts=2,
+            ),
+        ),
+        (
+            "cors.dev",
+            lambda: _fetch_text(
+                _cors_dev_search_request(target),
+                timeout,
+                attempts=2,
+            ),
+        ),
+        (
+            "Jina Reader",
+            lambda: _fetch_text(
+                _jina_search_request(target),
+                timeout,
+                attempts=2,
+            ),
+        ),
+        (
+            "Firecrawl",
+            lambda: _fetch_firecrawl_markdown(
+                _firecrawl_search_request(target),
+                timeout,
+            ),
+        ),
     )
     errors: list[str] = []
 
-    for request in requests_to_try:
+    for provider, fetch in providers:
         try:
-            return _fetch_text(request, timeout)
+            feed = fetch()
+            # A route can occasionally return an HTTP 200 challenge page or an
+            # unrelated product. Treat that as a failed route and try the next
+            # independent source instead of accepting the wrong stock state.
+            parse_search_feed(feed, expected_handle=handle)
+            return feed
         except StockProxyError as exc:
-            errors.append(str(exc))
+            errors.append(f"{provider}: {exc}")
 
     raise StockProxyError(
-        "Could not fetch the upstream feed directly or through Jina Reader: "
+        "Could not fetch the upstream feed through any network route: "
         + "; ".join(errors)
     )
 
@@ -284,7 +433,7 @@ def build_handler(
                     handle,
                     canonical_host=canonical_host,
                 )
-                metadata = parse_search_feed(feed)
+                metadata = parse_search_feed(feed, expected_handle=handle)
                 body = render_product_html(metadata)
             except StockProxyError as exc:
                 print(f"Stock proxy error for {handle}: {exc}", file=sys.stderr)

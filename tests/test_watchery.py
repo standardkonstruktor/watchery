@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from needs_browser import needs_browser  # noqa: E402
 from prepare_datastore import prepare_datastore  # noqa: E402
 from sanitize_datastore import sanitize_and_mark, scrub_value  # noqa: E402
 from stock_proxy import (  # noqa: E402
+    ProductMetadata,
     StockProxyError,
     parse_search_feed,
     render_product_html,
@@ -76,7 +78,75 @@ def test_shopkit_feed_rejects_unknown_availability() -> None:
         parse_search_feed(feed)
 
 
-def test_shopkit_feed_falls_back_to_fresh_jina_reader(
+@pytest.mark.parametrize(
+    "availability",
+    ["unavailable", "not available", "not in stock", "out of stock"],
+)
+def test_shopkit_negative_availability_never_means_in_stock(
+    availability: str,
+) -> None:
+    feed = SAMPLE_SHOPKIT_FEED.replace("out of stock", availability)
+
+    metadata = parse_search_feed(feed)
+
+    assert metadata.in_stock is False
+    assert metadata.availability == "out_of_stock"
+
+
+def test_shopkit_feed_rejects_a_different_product() -> None:
+    feed = SAMPLE_SHOPKIT_FEED.replace(
+        "https://example.com/product/example-product",
+        "https://example.com/product/another-product",
+    )
+
+    with pytest.raises(StockProxyError, match="different product"):
+        parse_search_feed(feed, expected_handle="example-product")
+
+
+def test_product_json_ld_cannot_close_the_script_element() -> None:
+    metadata = ProductMetadata(
+        name="</script><script>alert('x')</script>",
+        url="https://example.com/product/example-product",
+        price=1.0,
+        currency="EUR",
+        availability="in_stock",
+    )
+
+    document = render_product_html(metadata)
+
+    assert "</script><script>" not in document
+    assert "\\u003c/script\\u003e" in document
+
+
+def test_shopkit_http_client_errors_are_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_urlopen(request: object, timeout: int) -> object:
+        nonlocal calls
+        calls += 1
+        raise stock_proxy_module.HTTPError(
+            request.full_url,
+            401,
+            "Unauthorized",
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+
+    with pytest.raises(StockProxyError, match="401"):
+        stock_proxy_module._fetch_text(
+            stock_proxy_module.Request("https://r.jina.ai/https://example.com"),
+            timeout=1,
+            attempts=2,
+        )
+
+    assert calls == 1
+
+
+def test_shopkit_feed_falls_back_to_cors_dev(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FakeResponse:
@@ -88,16 +158,16 @@ def test_shopkit_feed_falls_back_to_fresh_jina_reader(
         def __exit__(self, *_args: object) -> None:
             return None
 
-        def read(self) -> bytes:
+        def read(self, size: int = -1) -> bytes:
             return SAMPLE_SHOPKIT_FEED.encode("utf-8")
 
     requests: list[object] = []
 
     def fake_urlopen(request: object, timeout: int) -> FakeResponse:
         requests.append(request)
-        if not request.full_url.startswith("https://r.jina.ai/"):
-            raise OSError("Azure route blocked")
-        return FakeResponse()
+        if request.full_url.startswith("https://proxy.cors.dev/"):
+            return FakeResponse()
+        raise OSError("Direct Shopkit route blocked")
 
     monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
     monkeypatch.setattr(stock_proxy_module.time, "sleep", lambda _seconds: None)
@@ -108,9 +178,147 @@ def test_shopkit_feed_falls_back_to_fresh_jina_reader(
     )
 
     assert feed == SAMPLE_SHOPKIT_FEED
-    assert len(requests) == 4
+    assert len(requests) == 3
+    assert requests[-1].full_url.startswith("https://proxy.cors.dev/https://")
+    assert "_watchery=" in requests[-1].full_url
+
+
+def test_shopkit_feed_rejects_an_invalid_direct_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.encode("utf-8")
+
+    requests: list[object] = []
+
+    def fake_urlopen(request: object, timeout: int) -> FakeResponse:
+        requests.append(request)
+        if request.full_url.startswith("https://proxy.cors.dev/"):
+            return FakeResponse(SAMPLE_SHOPKIT_FEED)
+        return FakeResponse("<html>bot challenge</html>")
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(stock_proxy_module.time, "sleep", lambda _seconds: None)
+
+    feed = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+
+    assert feed == SAMPLE_SHOPKIT_FEED
+    assert len(requests) == 2
+    assert requests[-1].full_url.startswith("https://proxy.cors.dev/")
+
+
+def test_shopkit_feed_falls_back_to_fresh_firecrawl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.encode("utf-8")
+
+    requests: list[object] = []
+
+    def fake_urlopen(request: object, timeout: int) -> FakeResponse:
+        requests.append(request)
+        if request.full_url == "https://api.firecrawl.dev/v2/scrape":
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "success": True,
+                        "data": {
+                            "markdown": SAMPLE_SHOPKIT_FEED,
+                            "metadata": {"statusCode": 200},
+                        },
+                    }
+                )
+            )
+        raise OSError("Earlier route blocked")
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(stock_proxy_module.time, "sleep", lambda _seconds: None)
+
+    feed = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+
+    assert feed == SAMPLE_SHOPKIT_FEED
+    assert len(requests) == 7
+    firecrawl_request = requests[-1]
+    assert firecrawl_request.get_method() == "POST"
+    payload = json.loads(firecrawl_request.data.decode("utf-8"))
+    assert payload["maxAge"] == 0
+    assert payload["storeInCache"] is False
+    assert payload["formats"] == ["markdown"]
+    assert "_watchery=" in payload["url"]
+    assert "Authorization" not in firecrawl_request.headers
+
+
+def test_shopkit_feed_falls_back_to_jina_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.encode("utf-8")
+
+    requests: list[object] = []
+
+    def fake_urlopen(request: object, timeout: int) -> FakeResponse:
+        requests.append(request)
+        if request.full_url == "https://api.firecrawl.dev/v2/scrape":
+            return FakeResponse('{"success":false,"error":"rate limited"}')
+        if request.full_url.startswith("https://r.jina.ai/"):
+            return FakeResponse(SAMPLE_SHOPKIT_FEED)
+        raise OSError("Earlier route blocked")
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(stock_proxy_module.time, "sleep", lambda _seconds: None)
+
+    feed = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+
+    assert feed == SAMPLE_SHOPKIT_FEED
+    assert len(requests) == 5
     assert requests[-1].full_url.startswith("https://r.jina.ai/https://")
     assert requests[-1].get_header("X-no-cache") == "true"
+    assert "_watchery=" in requests[-1].full_url
 
 
 def test_text_watch_payload_uses_content_filter() -> None:

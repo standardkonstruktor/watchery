@@ -46,16 +46,18 @@ its watch uses a Chrome service inside GitHub Actions and is restricted to the
 page heading and article body. This avoids login forms, carts, menus, footer
 content, and rotating Drupal values.
 
-The shop's canonical product hostname has an HTTP/2 failure from GitHub's
-Azure-hosted runners. The monitor therefore reads the shop's public Shopkit
-agent feed and converts its price and availability fields into JSON-LD with a
-small local adapter. If the direct route to Shopkit is blocked, the adapter
-falls back to Jina Reader with its cache explicitly disabled, so a stock
-transition is not hidden by stale cached content. changedetection.io's restock
-processor can then compare those fields normally, including every later
-out-of-stock → in-stock transition. The adapter runs on the runner host and
-is reached through Docker's host gateway; changedetection.io explicitly allows
-that private address because all external watch and notification destinations
+The shop's canonical product hostname has intermittent connection failures
+from GitHub-hosted runners. The monitor therefore reads the shop's public
+Shopkit agent feed and converts its price and availability fields into JSON-LD
+with a small local adapter. If the direct route to Shopkit is blocked, the
+adapter tries independent reader routes (cors.dev, Jina Reader with caching
+disabled, and Firecrawl with caching disabled). Every route receives a
+unique public URL token, preventing an intermediary from hiding a stock
+transition behind stale cached content. changedetection.io's restock processor
+can then compare those fields normally, including every later out-of-stock →
+in-stock transition. The adapter runs on the runner host and is reached
+through Docker's host gateway; changedetection.io explicitly allows that
+private address because all external watch and notification destinations
 remain fixed by the versioned configuration and Secrets. `link_to_open` keeps
 the notification link on the original product page.
 
@@ -199,6 +201,8 @@ runner IP addresses.
 - Discord and ntfy credentials are injected only at runtime and are removed
   before the datastore is cached or uploaded.
 - GitHub-hosted runner IP addresses can occasionally be blocked by a retailer.
+- The retailer reader fallbacks receive the public watch URL, but never GitHub
+  Secrets, notification credentials, or the saved comparison datastore.
 - A heavily protected shop may need a browser fetch, a different URL, or a
   future proxy option.
 - The GitHub Actions scheduler can delay or drop a run.
