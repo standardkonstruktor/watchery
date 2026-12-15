@@ -451,6 +451,35 @@ def test_notification_test_fails_without_delivery_identifier(
         send_notifications_module.send_both("Watchery test", "Hello")
 
 
+def test_notification_test_resolves_the_webhook_destination(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv(
+        "DISCORD_WEBHOOK_URL", "https://discord.com/api/webhooks/123/token"
+    )
+    monkeypatch.setenv("NTFY_TOPIC", "watchery-topic")
+    monkeypatch.setattr(
+        send_notifications_module.requests,
+        "post",
+        lambda url, **kwargs: _DeliveryResponse({"id": "message-1"}),
+    )
+    monkeypatch.setattr(
+        send_notifications_module.requests,
+        "get",
+        lambda url, **kwargs: _DeliveryResponse(
+            {"name": "Watchery", "channel_id": "channel-2", "guild_id": "guild-2"}
+        ),
+    )
+
+    send_notifications_module.send_both(
+        "Watchery test", "Hello", describe=True
+    )
+
+    output = capsys.readouterr().out
+    assert "Discord webhook name='Watchery'" in output
+    assert "https://discord.com/channels/guild-2/channel-2/message-1" in output
+
+
 def test_scrubber_removes_runtime_secrets() -> None:
     source = {
         "notification_urls": ["discord://id/token"],

@@ -121,7 +121,21 @@ def _send_ntfy(
     return _response_json(response)
 
 
-def send_both(title: str, message: str, url: str | None = None) -> None:
+def _discord_webhook_details(raw_webhook: str) -> dict[str, Any]:
+    """Look up where a webhook posts, which its message payload may omit."""
+    response = requests.get(_discord_http_url(raw_webhook), timeout=30)
+    if not response.ok:
+        return {}
+    return _response_json(response)
+
+
+def send_both(
+    title: str,
+    message: str,
+    url: str | None = None,
+    *,
+    describe: bool = False,
+) -> None:
     discord_raw = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     ntfy_raw = os.environ.get("NTFY_TOPIC", "").strip()
     if not discord_raw or not ntfy_raw:
@@ -139,45 +153,57 @@ def send_both(title: str, message: str, url: str | None = None) -> None:
     # as discord://ID/TOKEN, whose token differs from the raw secret value.
     _notification_urls, sensitive_values = notification_urls_from_env()
     failures: list[str] = []
+    results: dict[str, dict[str, Any]] = {}
     for name, sender in (
         ("Discord", lambda: _send_discord(discord_raw, title, message, url)),
         ("ntfy", lambda: _send_ntfy(ntfy_raw, title, message, url)),
     ):
         try:
             details = sender()
-            if name == "Discord":
-                message_id = details.get("id")
-                channel_id = details.get("channel_id")
-                if not message_id or not channel_id:
-                    raise WatcheryError(
-                        "Discord accepted the request but returned no message "
-                        "details"
-                    )
-                guild_id = details.get("guild_id") or "@me"
-                print(
-                    "Sent Discord notification "
-                    f"(message_id={message_id}, channel_id={channel_id}, "
-                    f"guild_id={guild_id})\n"
-                    "Open it at "
-                    f"https://discord.com/channels/{guild_id}/{channel_id}/"
-                    f"{message_id}"
+            if not details.get("id"):
+                raise WatcheryError(
+                    f"{name} accepted the request but returned no message id"
                 )
-            else:
-                message_id = details.get("id")
-                if not message_id:
-                    raise WatcheryError(
-                        "ntfy accepted the request but returned no message id"
-                    )
-                topic = _ntfy_topic(ntfy_raw)
-                print(
-                    f"Sent ntfy notification (message_id={message_id}, "
-                    f"topic_fingerprint={topic_fingerprint(topic)}, "
-                    f"topic_length={len(topic)})"
-                )
+            results[name] = details
         except Exception as exc:  # Both channels must be attempted.
             failures.append(f"{name}: {redact_text(str(exc), sensitive_values)}")
+
+    if "Discord" in results:
+        details = results["Discord"]
+        webhook = _discord_webhook_details(discord_raw) if describe else {}
+        message_id = details["id"]
+        channel_id = details.get("channel_id") or webhook.get("channel_id")
+        guild_id = webhook.get("guild_id") or details.get("guild_id")
+        print(
+            f"Sent Discord notification (message_id={message_id}, "
+            f"channel_id={channel_id}, guild_id={guild_id})"
+        )
+        if webhook:
+            print(
+                f"Discord webhook name={webhook.get('name')!r}, "
+                f"posts to channel_id={webhook.get('channel_id')}"
+            )
+        if guild_id and channel_id:
+            print(
+                "Open it at "
+                f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
+            )
+        else:
+            print(
+                "Discord did not report a guild id, so no jump link is available"
+            )
+
+    if "ntfy" in results:
+        topic = _ntfy_topic(ntfy_raw)
+        print(
+            f"Sent ntfy notification (message_id={results['ntfy']['id']}, "
+            f"topic_fingerprint={topic_fingerprint(topic)}, "
+            f"topic_length={len(topic)})"
+        )
+
     if failures:
         raise WatcheryError("; ".join(failures))
+
 
 
 def report_errors(report_path: Path) -> bool:
@@ -211,6 +237,7 @@ def main() -> int:
             "Discord and ntfy are configured correctly. "
             "No website change was detected.",
             None,
+            describe=True,
         )
         did_something = True
     if args.report:
