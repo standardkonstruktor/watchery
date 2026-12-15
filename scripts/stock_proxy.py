@@ -18,6 +18,7 @@ from urllib.request import Request, urlopen
 
 DEFAULT_SHOP_ORIGIN = "https://ursinho-a-galope.shopk.it"
 DEFAULT_CANONICAL_HOST = "loja.ursinhoagalope.pt"
+JINA_READER_ORIGIN = "https://r.jina.ai/"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -163,18 +164,35 @@ def render_product_html(metadata: ProductMetadata) -> str:
 """
 
 
-def fetch_search_feed(
+def _fetch_text(request: Request, timeout: int, attempts: int = 3) -> str:
+    """Fetch a text response, retrying transient network failures."""
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                body = response.read().decode("utf-8")
+            if response.status != 200:
+                raise StockProxyError(
+                    f"The upstream feed returned HTTP {response.status}"
+                )
+            return body
+        except (HTTPError, URLError, TimeoutError, OSError) as exc:
+            last_error = exc
+            if attempt < attempts - 1:
+                time.sleep(attempt + 1)
+
+    raise StockProxyError(
+        f"Could not fetch the upstream feed: {last_error}"
+    ) from last_error
+
+
+def _direct_search_request(
     shop_origin: str,
     handle: str,
-    timeout: int = 30,
-    canonical_host: str = DEFAULT_CANONICAL_HOST,
-) -> str:
-    """Fetch and validate Shopkit's public agent-oriented product search feed."""
-    if not HANDLE_PATTERN.fullmatch(handle):
-        raise StockProxyError("Invalid product handle")
-
+    canonical_host: str,
+) -> Request:
     url = f"{shop_origin.rstrip('/')}/.well-known/search?q={quote(handle)}"
-    request = Request(
+    return Request(
         url,
         headers={
             # Shopkit otherwise redirects to the canonical store hostname, which
@@ -189,24 +207,47 @@ def fetch_search_feed(
         },
     )
 
-    last_error: Exception | None = None
-    for attempt in range(3):
+
+def _jina_search_request(shop_origin: str, handle: str) -> Request:
+    target = f"{shop_origin.rstrip('/')}/.well-known/search?q={quote(handle)}"
+    return Request(
+        f"{JINA_READER_ORIGIN}{target}",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/plain",
+            # Stock transitions must never be served from Jina's cache.
+            "X-No-Cache": "true",
+            "X-Timeout": "45",
+        },
+    )
+
+
+def fetch_search_feed(
+    shop_origin: str,
+    handle: str,
+    timeout: int = 30,
+    canonical_host: str = DEFAULT_CANONICAL_HOST,
+) -> str:
+    """Fetch Shopkit's product search feed directly or through Jina Reader."""
+    if not HANDLE_PATTERN.fullmatch(handle):
+        raise StockProxyError("Invalid product handle")
+
+    requests_to_try = (
+        _direct_search_request(shop_origin, handle, canonical_host),
+        _jina_search_request(shop_origin, handle),
+    )
+    errors: list[str] = []
+
+    for request in requests_to_try:
         try:
-            with urlopen(request, timeout=timeout) as response:
-                body = response.read().decode("utf-8")
-            if response.status != 200:
-                raise StockProxyError(
-                    f"The upstream feed returned HTTP {response.status}"
-                )
-            return body
-        except (HTTPError, URLError, TimeoutError, OSError) as exc:
-            last_error = exc
-            if attempt < 2:
-                time.sleep(attempt + 1)
+            return _fetch_text(request, timeout)
+        except StockProxyError as exc:
+            errors.append(str(exc))
 
     raise StockProxyError(
-        f"Could not fetch the upstream feed: {last_error}"
-    ) from last_error
+        "Could not fetch the upstream feed directly or through Jina Reader: "
+        + "; ".join(errors)
+    )
 
 
 def build_handler(

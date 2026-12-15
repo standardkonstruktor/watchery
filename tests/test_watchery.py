@@ -8,6 +8,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import stock_proxy as stock_proxy_module  # noqa: E402
 import wait_for_checks as wait_for_checks_module  # noqa: E402
 from needs_browser import needs_browser  # noqa: E402
 from prepare_datastore import prepare_datastore  # noqa: E402
@@ -73,6 +74,43 @@ def test_shopkit_feed_rejects_unknown_availability() -> None:
 
     with pytest.raises(StockProxyError, match="Unrecognised availability"):
         parse_search_feed(feed)
+
+
+def test_shopkit_feed_falls_back_to_fresh_jina_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return SAMPLE_SHOPKIT_FEED.encode("utf-8")
+
+    requests: list[object] = []
+
+    def fake_urlopen(request: object, timeout: int) -> FakeResponse:
+        requests.append(request)
+        if not request.full_url.startswith("https://r.jina.ai/"):
+            raise OSError("Azure route blocked")
+        return FakeResponse()
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(stock_proxy_module.time, "sleep", lambda _seconds: None)
+
+    feed = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+
+    assert feed == SAMPLE_SHOPKIT_FEED
+    assert len(requests) == 4
+    assert requests[-1].full_url.startswith("https://r.jina.ai/https://")
+    assert requests[-1].get_header("X-no-cache") == "true"
 
 
 def test_text_watch_payload_uses_content_filter() -> None:

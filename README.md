@@ -49,10 +49,12 @@ content, and rotating Drupal values.
 The shop's canonical product hostname has an HTTP/2 failure from GitHub's
 Azure-hosted runners. The monitor therefore reads the shop's public Shopkit
 agent feed and converts its price and availability fields into JSON-LD with a
-small local adapter. changedetection.io's restock processor can then compare
-those fields normally, including every later out-of-stock → in-stock
-transition. `link_to_open` keeps the notification link on the original product
-page.
+small local adapter. If the direct route to Shopkit is blocked, the adapter
+falls back to Jina Reader with its cache explicitly disabled, so a stock
+transition is not hidden by stale cached content. changedetection.io's restock
+processor can then compare those fields normally, including every later
+out-of-stock → in-stock transition. `link_to_open` keeps the notification link
+on the original product page.
 
 The first check establishes a baseline and does not notify. A later
 out-of-stock → in-stock transition on the product does notify.
