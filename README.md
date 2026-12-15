@@ -91,9 +91,11 @@ and post to that channel.
 One way to generate a suitable topic in PowerShell is:
 
 ```powershell
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 $bytes = New-Object byte[] 24
-[Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-"watchery-" + [Convert]::ToHexString($bytes).ToLower()
+$rng.GetBytes($bytes)
+$rng.Dispose()
+"watchery-" + [System.BitConverter]::ToString($bytes).Replace("-", "").ToLower()
 ```
 
 Subscribe to that exact topic in the Android app before continuing.
