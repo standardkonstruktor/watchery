@@ -5,7 +5,7 @@ services:
       PLAYWRIGHT_BYPASS_CSP: "false"
     depends_on:
       browser-sockpuppet-chrome:
-        condition: service_started
+        condition: service_healthy
 
   browser-sockpuppet-chrome:
     image: dgtlmoon/sockpuppetbrowser:0.0.5
@@ -21,3 +21,16 @@ services:
       SCREEN_HEIGHT: "1024"
       SCREEN_DEPTH: "16"
       MAX_CONCURRENT_CHROME_PROCESSES: "2"
+      # Headful Chrome under Xvfb is less likely to be rejected as a bot.
+      CHROME_HEADFUL: "true"
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - /usr/src/app/docker-health-check.py
+        - --host
+        - http://localhost
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s

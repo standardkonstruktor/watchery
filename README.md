@@ -36,14 +36,16 @@ the next successful check creates a fresh baseline instead of sending a false
 
 | Watch | Mode | Fetch | Purpose |
 |---|---|---|---|
-| [Nailland — Coming soon](https://nailland.hu/en/coming-soon) | Text diff | HTTP | Notices changes to collection and restock announcements |
-| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | HTTP | Alerts on an out-of-stock → in-stock transition |
+| [Nailland — Coming soon](https://nailland.hu/en/coming-soon) | Text diff | Browser | Notices changes to collection and restock announcements |
+| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | Browser | Alerts on an out-of-stock → in-stock transition |
 
-Both pages contain their meaningful content in the initial server response, so
-they do not need Chrome. The Nailland watch is restricted to the page heading
-and article body, which avoids login forms, carts, menus, footer content, and
-rotating Drupal values. The product page exposes its stock state in JSON-LD and
-Open Graph metadata, so the restock processor can read it directly.
+Both pages contain their meaningful content in the initial server response, but
+both reject ordinary HTTP requests from GitHub-hosted runner IP addresses. A
+Chrome service therefore runs inside GitHub Actions for the checks.
+The Nailland watch is restricted to the page heading and article body, which
+avoids login forms, carts, menus, footer content, and rotating Drupal values.
+The product page exposes its stock state in JSON-LD and Open Graph metadata, so
+the restock processor can read it directly.
 
 The first check establishes a baseline and does not notify. A later
 out-of-stock → in-stock transition on the product does notify.
@@ -175,7 +177,8 @@ fetcher and add browser steps:
 
 The workflow automatically starts the optional Chrome/Sockpuppetbrowser
 container when any watch uses `html_webdriver` or browser steps. The current
-two watches use the faster HTTP fetcher and do not start Chrome.
+two watches use it because their sites block direct requests from GitHub's
+runner IP addresses.
 
 ## Public-repository limitations
 

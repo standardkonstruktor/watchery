@@ -3,9 +3,6 @@ version: 1
 defaults:
   fetch_backend: html_requests
   headers:
-    User-Agent: >-
-      Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36
-      (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
     Accept-Language: en-US,en;q=0.9
   time_between_check:
     weeks: 0
@@ -26,7 +23,8 @@ watches:
     title: Nailland - Coming soon
     url: https://nailland.hu/en/coming-soon
     mode: text
-    fetch_backend: html_requests
+    fetch_backend: html_webdriver
+    webdriver_delay: 3
     include_filters:
       - "#page-title, article.node-page .field-name-body .field-item"
     trim_text_whitespace: true
@@ -36,7 +34,8 @@ watches:
     title: Ursinho a Galope - Grimm's rectangular bases
     url: https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s
     mode: restock
-    fetch_backend: html_requests
+    fetch_backend: html_webdriver
+    webdriver_delay: 3
     restock:
       in_stock_processing: in_stock_only
       follow_price_changes: false

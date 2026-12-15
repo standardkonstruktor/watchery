@@ -36,6 +36,7 @@ def test_text_watch_payload_uses_content_filter() -> None:
     payload = build_watch_payload(watch, config["defaults"], ["discord://id/token"])
 
     assert payload["processor"] == "text_json_diff"
+    assert payload["fetch_backend"] == "html_webdriver"
     assert payload["include_filters"] == [
         "#page-title, article.node-page .field-name-body .field-item"
     ]
@@ -119,8 +120,8 @@ watches:
         load_watch_config(config_file)
 
 
-def test_current_watches_do_not_need_browser() -> None:
-    assert needs_browser(ROOT / "config" / "watches.yml") is False
+def test_current_watches_need_browser_for_anti_bot_sites() -> None:
+    assert needs_browser(ROOT / "config" / "watches.yml") is True
 
 
 def test_default_browser_backend_starts_browser_service(tmp_path: Path) -> None:
