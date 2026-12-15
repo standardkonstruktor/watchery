@@ -124,6 +124,12 @@ def test_current_watches_need_browser_for_anti_bot_sites() -> None:
     assert needs_browser(ROOT / "config" / "watches.yml") is True
 
 
+def test_browser_uses_http11_for_compatible_shop_servers() -> None:
+    compose = (ROOT / "compose.browser.yaml").read_text(encoding="utf-8")
+
+    assert "--disable-http2=true" in compose
+
+
 def test_default_browser_backend_starts_browser_service(tmp_path: Path) -> None:
     config_file = tmp_path / "watches.yml"
     config_file.write_text(
