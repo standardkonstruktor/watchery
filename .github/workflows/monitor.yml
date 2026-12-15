@@ -72,6 +72,8 @@ jobs:
         env:
           FORCE_BROWSER: ${{ inputs.force_browser }}
         run: |
+          echo "WATCHERY_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "WATCHERY_GID=$(id -g)" >> "$GITHUB_ENV"
           if [ "$FORCE_BROWSER" = "true" ]; then
             echo "value=true" >> "$GITHUB_OUTPUT"
             echo "COMPOSE_FILE=compose.actions.yaml:compose.browser.yaml" >> "$GITHUB_ENV"

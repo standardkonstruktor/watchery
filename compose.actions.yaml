@@ -7,11 +7,17 @@ services:
     hostname: changedetection
     init: true
     restart: "no"
+    # Run with the host runner's UID/GID so both this process and the container
+    # can read and write the bind-mounted datastore. The workflow exports
+    # WATCHERY_UID/WATCHERY_GID before starting Compose.
+    user: "${WATCHERY_UID:-1000}:${WATCHERY_GID:-1000}"
     ports:
       - "127.0.0.1:5000:5000"
     volumes:
       - ./.watchery-state/datastore:/datastore
     environment:
+      HOME: /tmp
+      XDG_CACHE_HOME: /tmp/.cache
       LISTEN_HOST: "0.0.0.0"
       PORT: "5000"
       TZ: Europe/Dublin
