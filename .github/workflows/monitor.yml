@@ -109,11 +109,14 @@ jobs:
             exit 1
           fi
 
-          curl --fail --silent --show-error \
+          if ! curl --fail --silent --show-error \
             --retry 3 \
             --retry-all-errors \
             http://127.0.0.1:5055/product/bases-retagulares-natural-grimm-s \
-            > "$RUN_STATE_DIR/stock-probe.html"
+            > "$RUN_STATE_DIR/stock-probe.html"; then
+            cat "$RUN_STATE_DIR/stock-proxy.log" >&2
+            exit 1
+          fi
           if ! grep -q '"availability": "https://schema.org/' \
             "$RUN_STATE_DIR/stock-probe.html"; then
             cat "$RUN_STATE_DIR/stock-proxy.log" >&2

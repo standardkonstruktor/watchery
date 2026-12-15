@@ -17,6 +17,7 @@ from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
 DEFAULT_SHOP_ORIGIN = "https://ursinho-a-galope.shopk.it"
+DEFAULT_CANONICAL_HOST = "loja.ursinhoagalope.pt"
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -162,7 +163,12 @@ def render_product_html(metadata: ProductMetadata) -> str:
 """
 
 
-def fetch_search_feed(shop_origin: str, handle: str, timeout: int = 30) -> str:
+def fetch_search_feed(
+    shop_origin: str,
+    handle: str,
+    timeout: int = 30,
+    canonical_host: str = DEFAULT_CANONICAL_HOST,
+) -> str:
     """Fetch and validate Shopkit's public agent-oriented product search feed."""
     if not HANDLE_PATTERN.fullmatch(handle):
         raise StockProxyError("Invalid product handle")
@@ -171,6 +177,12 @@ def fetch_search_feed(shop_origin: str, handle: str, timeout: int = 30) -> str:
     request = Request(
         url,
         headers={
+            # Shopkit otherwise redirects to the canonical store hostname, which
+            # is unreliable from GitHub's Azure-hosted runners. The Host header
+            # keeps the request on Shopkit's working alias while routing it to
+            # the correct store.
+            "Host": canonical_host,
+            "X-Forwarded-Proto": "https",
             "User-Agent": USER_AGENT,
             "Accept": "text/markdown",
             "Accept-Language": "en-US,en;q=0.9",
@@ -197,7 +209,10 @@ def fetch_search_feed(shop_origin: str, handle: str, timeout: int = 30) -> str:
     ) from last_error
 
 
-def build_handler(shop_origin: str) -> type[BaseHTTPRequestHandler]:
+def build_handler(
+    shop_origin: str,
+    canonical_host: str = DEFAULT_CANONICAL_HOST,
+) -> type[BaseHTTPRequestHandler]:
     class StockProxyHandler(BaseHTTPRequestHandler):
         server_version = "WatcheryStockProxy/1.0"
 
@@ -223,7 +238,11 @@ def build_handler(shop_origin: str) -> type[BaseHTTPRequestHandler]:
 
             handle = unquote(match.group(1))
             try:
-                feed = fetch_search_feed(shop_origin, handle)
+                feed = fetch_search_feed(
+                    shop_origin,
+                    handle,
+                    canonical_host=canonical_host,
+                )
                 metadata = parse_search_feed(feed)
                 body = render_product_html(metadata)
             except StockProxyError as exc:
@@ -251,10 +270,15 @@ def main() -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", default=5055, type=int)
     parser.add_argument("--shop-origin", default=DEFAULT_SHOP_ORIGIN)
+    parser.add_argument("--canonical-host", default=DEFAULT_CANONICAL_HOST)
     args = parser.parse_args()
 
     server = ThreadingHTTPServer(
-        (args.host, args.port), build_handler(args.shop_origin.rstrip("/"))
+        (args.host, args.port),
+        build_handler(
+            args.shop_origin.rstrip("/"),
+            canonical_host=args.canonical_host,
+        ),
     )
     print(
         f"Stock proxy listening on http://{args.host}:{args.port}",
