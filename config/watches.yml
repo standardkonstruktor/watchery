@@ -32,17 +32,12 @@ watches:
 
   - id: galope-grimms-rectangular-bases
     title: Ursinho a Galope - Grimm's rectangular bases
-    # The Shopkit CNAME avoids a canonical-hostname HTTP/2 failure on GitHub's
-    # Azure runners. The Host header keeps Shopkit from redirecting to HTTPS.
-    url: https://ursinho-a-galope.shopk.it/product/bases-retagulares-natural-grimm-s
+    # A local adapter converts Shopkit's public agent feed into JSON-LD so the
+    # restock processor can compare stock transitions reliably.
+    url: http://host.docker.internal:5055/product/bases-retagulares-natural-grimm-s
     link_to_open: https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s
     mode: restock
     fetch_backend: html_requests
-    headers:
-      Host: loja.ursinhoagalope.pt
-      User-Agent: >-
-        Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36
-        (KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36
     restock:
       in_stock_processing: in_stock_only
       follow_price_changes: false

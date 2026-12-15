@@ -16,6 +16,7 @@ be paid for.
 GitHub Actions (scheduled)
   ├─ restore the previous changedetection.io datastore
   ├─ pause restored watches so startup cannot miss a change
+  ├─ start the retailer stock adapter
   ├─ start changedetection.io
   ├─ synchronize config/watches.yml through the REST API
   ├─ attach Discord and ntfy destinations from GitHub Secrets
@@ -43,12 +44,15 @@ Both pages contain their meaningful content in the initial server response.
 Nailland blocks ordinary requests from GitHub-hosted runner IP addresses, so
 its watch uses a Chrome service inside GitHub Actions and is restricted to the
 page heading and article body. This avoids login forms, carts, menus, footer
-content, and rotating Drupal values. The product watch uses the shop's public
-Shopkit CNAME with the canonical `Host` header because the canonical hostname
-has an HTTP/2 failure on GitHub's Azure-hosted runners; `link_to_open` keeps
-the notification link on the original product page. The product page exposes
-its stock state in JSON-LD and Open Graph metadata, so the restock processor
-can read it directly.
+content, and rotating Drupal values.
+
+The shop's canonical product hostname has an HTTP/2 failure from GitHub's
+Azure-hosted runners. The monitor therefore reads the shop's public Shopkit
+agent feed and converts its price and availability fields into JSON-LD with a
+small local adapter. changedetection.io's restock processor can then compare
+those fields normally, including every later out-of-stock → in-stock
+transition. `link_to_open` keeps the notification link on the original product
+page.
 
 The first check establishes a baseline and does not notify. A later
 out-of-stock → in-stock transition on the product does notify.
@@ -180,7 +184,7 @@ fetcher and add browser steps:
 
 The workflow automatically starts the optional Chrome/Sockpuppetbrowser
 container when any watch uses `html_webdriver` or browser steps. The current
-two watches use it because their sites block direct requests from GitHub's
+Nailland watch uses it because the site blocks direct requests from GitHub's
 runner IP addresses.
 
 ## Public-repository limitations
@@ -258,6 +262,6 @@ is enabled and that the keepalive workflow has been running.
 config/watches.yml               Versioned watch definitions
 compose.actions.yaml             changedetection.io service
 compose.browser.yaml             Optional Chrome/Sockpuppetbrowser overlay
-scripts/                         API synchronization, checks, reporting, sanitizing
+scripts/                         API synchronization, checks, stock adapter, reporting
 tests/                           Unit tests for configuration and secret handling
 ```

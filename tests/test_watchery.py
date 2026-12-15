@@ -12,6 +12,11 @@ import wait_for_checks as wait_for_checks_module  # noqa: E402
 from needs_browser import needs_browser  # noqa: E402
 from prepare_datastore import prepare_datastore  # noqa: E402
 from sanitize_datastore import sanitize_and_mark, scrub_value  # noqa: E402
+from stock_proxy import (  # noqa: E402
+    StockProxyError,
+    parse_search_feed,
+    render_product_html,
+)
 from wait_for_checks import wait_for_checks  # noqa: E402
 from watchery_common import (  # noqa: E402
     ConfigError,
@@ -26,6 +31,48 @@ def test_repository_configuration_is_valid() -> None:
     config = load_watch_config(ROOT / "config" / "watches.yml")
     assert len(config["watches"]) == 2
     assert {watch["mode"] for watch in config["watches"]} == {"text", "restock"}
+
+
+SAMPLE_SHOPKIT_FEED = """# Search results for: "example-product"
+
+Products found at Example Store (https://example.com/): 1
+
+## [Example Product](https://example.com/product/example-product)
+
+- Price: 44,70 €
+- Availability: out of stock
+
+Example description.
+"""
+
+
+def test_shopkit_feed_is_converted_to_restock_metadata() -> None:
+    metadata = parse_search_feed(SAMPLE_SHOPKIT_FEED)
+
+    assert metadata.name == "Example Product"
+    assert metadata.price == 44.7
+    assert metadata.currency == "EUR"
+    assert metadata.availability == "out_of_stock"
+
+    document = render_product_html(metadata)
+    assert '"availability": "https://schema.org/OutOfStock"' in document
+    assert '"price": 44.7' in document
+
+
+def test_shopkit_feed_detects_in_stock() -> None:
+    feed = SAMPLE_SHOPKIT_FEED.replace("out of stock", "in stock")
+
+    metadata = parse_search_feed(feed)
+
+    assert metadata.in_stock is True
+    assert "https://schema.org/InStock" in render_product_html(metadata)
+
+
+def test_shopkit_feed_rejects_unknown_availability() -> None:
+    feed = SAMPLE_SHOPKIT_FEED.replace("out of stock", "ask us")
+
+    with pytest.raises(StockProxyError, match="Unrecognised availability"):
+        parse_search_feed(feed)
 
 
 def test_text_watch_payload_uses_content_filter() -> None:
@@ -55,10 +102,8 @@ def test_restock_watch_payload_uses_stock_only_mode() -> None:
 
     assert payload["processor"] == "restock_diff"
     assert payload["fetch_backend"] == "html_requests"
-    assert payload["headers"]["Host"] == "loja.ursinhoagalope.pt"
-    assert "Mozilla/5.0" in payload["headers"]["User-Agent"]
     assert payload["url"] == (
-        "https://ursinho-a-galope.shopk.it/product/"
+        "http://host.docker.internal:5055/product/"
         "bases-retagulares-natural-grimm-s"
     )
     assert payload["link_to_open"] == (
@@ -269,3 +314,7 @@ def test_monitor_workflow_only_persists_stopped_sanitized_state() -> None:
     assert "watchery-state-${{ github.run_id }}-${{ github.run_attempt }}" in workflow
     assert 'if [ "$value" = "true" ]; then' in workflow
     assert "compose.actions.yaml:compose.browser.yaml" in workflow
+    assert "scripts/stock_proxy.py" in workflow
+    assert "host.docker.internal:host-gateway" in (
+        ROOT / "compose.actions.yaml"
+    ).read_text(encoding="utf-8")

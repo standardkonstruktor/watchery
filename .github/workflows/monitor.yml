@@ -88,6 +88,39 @@ jobs:
             fi
           fi
 
+      - name: Start retailer stock adapter
+        run: |
+          nohup python scripts/stock_proxy.py \
+            --host 0.0.0.0 \
+            --port 5055 \
+            > "$RUN_STATE_DIR/stock-proxy.log" 2>&1 &
+          echo "$!" > "$RUN_STATE_DIR/stock-proxy.pid"
+
+          ready=false
+          for _ in $(seq 1 20); do
+            if curl --fail --silent http://127.0.0.1:5055/healthz >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "true" ]; then
+            cat "$RUN_STATE_DIR/stock-proxy.log" >&2
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            --retry 3 \
+            --retry-all-errors \
+            http://127.0.0.1:5055/product/bases-retagulares-natural-grimm-s \
+            > "$RUN_STATE_DIR/stock-probe.html"
+          if ! grep -q '"availability": "https://schema.org/' \
+            "$RUN_STATE_DIR/stock-probe.html"; then
+            cat "$RUN_STATE_DIR/stock-proxy.log" >&2
+            echo "The retailer stock adapter did not return product metadata" >&2
+            exit 1
+          fi
+
       - name: Start changedetection.io
         run: docker compose up -d
 
@@ -147,6 +180,14 @@ jobs:
             exit 1
           fi
           printf 'stopped\n' > "$RUN_STATE_DIR/container-stopped"
+
+      - name: Stop retailer stock adapter
+        if: always()
+        run: |
+          if [ -f "$RUN_STATE_DIR/stock-proxy.pid" ]; then
+            proxy_pid="$(cat "$RUN_STATE_DIR/stock-proxy.pid")"
+            kill "$proxy_pid" 2>/dev/null || true
+          fi
 
       - name: Remove credentials from persisted state
         if: always()
