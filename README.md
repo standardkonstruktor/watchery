@@ -53,8 +53,11 @@ small local adapter. If the direct route to Shopkit is blocked, the adapter
 falls back to Jina Reader with its cache explicitly disabled, so a stock
 transition is not hidden by stale cached content. changedetection.io's restock
 processor can then compare those fields normally, including every later
-out-of-stock → in-stock transition. `link_to_open` keeps the notification link
-on the original product page.
+out-of-stock → in-stock transition. The adapter runs on the runner host and
+is reached through Docker's host gateway; changedetection.io explicitly allows
+that private address because all external watch and notification destinations
+remain fixed by the versioned configuration and Secrets. `link_to_open` keeps
+the notification link on the original product page.
 
 The first check establishes a baseline and does not notify. A later
 out-of-stock → in-stock transition on the product does notify.

@@ -32,6 +32,9 @@ services:
       LLM_FEATURES_DISABLED: "true"
       DISABLE_VERSION_CHECK: "true"
       HIDE_REFERER: "true"
+      # The retailer adapter runs on the runner host and is intentionally
+      # reachable only through Docker's host gateway.
+      ALLOW_IANA_RESTRICTED_ADDRESSES: "true"
     healthcheck:
       test:
         - CMD
