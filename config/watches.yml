@@ -47,3 +47,143 @@ watches:
         {{diff|truncate(1000)}}
 
         Open: {{watch_open_url}}
+
+  - id: cristinasiopa-grimms-natural-semicircles
+    title: Cristina Siopa - Grimm's natural semi-circles
+    # Shopify pages are rate limited for some runner addresses. The adapter
+    # reads the product JSON-LD through independent network routes.
+    url: http://host.docker.internal:5055/shopify/cristinasiopa.pt/product/semi-circulos-naturais
+    link_to_open: https://cristinasiopa.pt/en/collections/grimms/products/semi-circulos-naturais
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: cristinasiopa-grimms-rainbow-semicircles
+    title: Cristina Siopa - Grimm's rainbow semi-circles
+    url: http://host.docker.internal:5055/shopify/cristinasiopa.pt/product/semi-circulos-arco-iris
+    link_to_open: https://cristinasiopa.pt/en/collections/grimms/products/semi-circulos-arco-iris
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: cristinasiopa-grimms-rainbow-rectangular-bases
+    title: Cristina Siopa - Grimm's rainbow rectangular bases
+    url: http://host.docker.internal:5055/shopify/cristinasiopa.pt/product/bases-rectangulares-arco-iris
+    link_to_open: https://cristinasiopa.pt/en/collections/grimms/products/bases-rectangulares-arco-iris
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: waldorfshop-grimms-nature-semicircles
+    title: Waldorfshop - Grimm's nature semi-circles
+    url: https://www.waldorfshop.eu/en/p/grimms-nature-semicircles_10001528
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: mumuchu-grimms-rainbow-semicircles
+    title: Mumuchu - Grimm's rainbow semi-circles
+    url: https://www.mumuchu.com/set-11-piezas-de-madera-semicirculos-colores-grimm-s.html
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: veobio-grimms-colored-rainbow-boards
+    title: Veobio - Grimm's colored rainbow boards
+    url: http://host.docker.internal:5055/shopify/www.veobio.es/product/tablones-de-colores-para-arco-iris-waldorf-grimms
+    link_to_open: https://www.veobio.es/products/tablones-de-colores-para-arco-iris-waldorf-grimms
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: veobio-grimms-natural-rainbow-boards
+    title: Veobio - Grimm's natural rainbow boards
+    url: http://host.docker.internal:5055/shopify/www.veobio.es/product/tablones-de-madera-natural-para-arco-iris-waldorf-grimms
+    link_to_open: https://www.veobio.es/products/tablones-de-madera-natural-para-arco-iris-waldorf-grimms
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: veobio-grimms-rainbow-semicircles
+    title: Veobio - Grimm's rainbow semi-circles
+    url: http://host.docker.internal:5055/shopify/www.veobio.es/product/semicirculos-arco-iris-waldorf
+    link_to_open: https://www.veobio.es/products/semicirculos-arco-iris-waldorf?_pos=7&_sid=95e4752e6&_ss=r
+    mode: restock
+    restock:
+      in_stock_processing: in_stock_only
+      follow_price_changes: false
+    notifications:
+      title: "Watchery restock: {{watch_title}}"
+      body: |-
+        {{diff|truncate(1000)}}
+
+        Open: {{watch_open_url}}
+
+  - id: bosquefeliz-grimms-brand
+    title: Bosque Feliz - Grimm's brand listing
+    # Shopkit serves its HTML brand page behind a JavaScript challenge. The
+    # adapter reads the same catalogue through Shopkit's public agent search
+    # feed and lists only in-stock products, so removals stay silent and new
+    # stock is reported.
+    url: http://host.docker.internal:5056/search/grimm-s?contains=grimm
+    link_to_open: https://www.bosquefeliz.pt/brand/grimm-s?order_by=price_desc
+    mode: text
+    filter_text_removed: false
+
+  - id: espaciodemita-grimms-category
+    title: El Espacio de Mita - Grimm's category
+    # The adapter reads the WooCommerce product grid directly (the store's
+    # JSON API is intermittently unavailable) and lists only in-stock products.
+    url: http://host.docker.internal:5055/woo/elespaciodemita.es/page/categoria-producto/juguetes/grimms
+    link_to_open: https://elespaciodemita.es/categoria-producto/juguetes/grimms/?orderby=price-desc
+    mode: text
+    filter_text_removed: false

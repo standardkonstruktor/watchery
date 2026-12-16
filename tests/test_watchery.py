@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from stock_proxy import (  # noqa: E402
     ProductMetadata,
     StockProxyError,
     parse_search_feed,
+    parse_search_products,
     render_product_html,
 )
 from wait_for_checks import wait_for_checks  # noqa: E402
@@ -34,8 +36,37 @@ from watchery_common import (  # noqa: E402
 
 def test_repository_configuration_is_valid() -> None:
     config = load_watch_config(ROOT / "config" / "watches.yml")
-    assert len(config["watches"]) == 2
-    assert {watch["mode"] for watch in config["watches"]} == {"text", "restock"}
+    watches = {watch["id"]: watch for watch in config["watches"]}
+    assert len(watches) == 12
+    assert {watch["mode"] for watch in watches.values()} == {"text", "restock"}
+    assert watches["bosquefeliz-grimms-brand"]["filter_text_removed"] is False
+    assert watches["espaciodemita-grimms-category"]["filter_text_removed"] is False
+    assert watches["waldorfshop-grimms-nature-semicircles"]["mode"] == "restock"
+    assert watches["mumuchu-grimms-rainbow-semicircles"]["mode"] == "restock"
+
+
+def test_adapter_watch_urls_match_adapter_routes() -> None:
+    config = load_watch_config(ROOT / "config" / "watches.yml")
+    adapter_urls = [
+        watch["url"]
+        for watch in config["watches"]
+        if "host.docker.internal" in watch["url"]
+    ]
+    patterns = (
+        r"http://host\.docker\.internal:5055/product/[a-z0-9-]+",
+        r"http://host\.docker\.internal:5055/shopify/"
+        r"[a-z0-9.-]+/product/[a-z0-9-]+",
+        r"http://host\.docker\.internal:5055/woo/"
+        r"[a-z0-9.-]+/page/[a-z0-9/_-]+",
+        r"http://host\.docker\.internal:5056/search/"
+        r"[a-z0-9 ._&'()#-]+(?:\?contains=[a-z0-9-]+)?",
+    )
+
+    assert len(adapter_urls) == 9
+    for url in adapter_urls:
+        assert any(re.fullmatch(pattern, url) for pattern in patterns), (
+            f"Unknown adapter route: {url}"
+        )
 
 
 SAMPLE_SHOPKIT_FEED = """# Search results for: "example-product"
@@ -78,6 +109,36 @@ def test_shopkit_feed_rejects_unknown_availability() -> None:
 
     with pytest.raises(StockProxyError, match="Unrecognised availability"):
         parse_search_feed(feed)
+
+
+def test_shopkit_search_yields_every_complete_product() -> None:
+    second = (
+        "## [Rainbow Board](https://example.com/product/rainbow-board)\n\n"
+        "- Price: 56,35 €\n"
+        "- Availability: in stock\n"
+    )
+    feed = SAMPLE_SHOPKIT_FEED + "\n" + second
+
+    products = parse_search_products(feed)
+
+    assert [product.name for product in products] == [
+        "Example Product",
+        "Rainbow Board",
+    ]
+    assert products[0].in_stock is False
+    assert products[1].in_stock is True
+    assert products[1].price == 56.35
+
+
+def test_shopkit_search_skips_an_incomplete_product() -> None:
+    incomplete = (
+        "## [No Price](https://example.com/product/no-price)\n\n"
+        "- Availability: in stock\n"
+    )
+
+    products = parse_search_products(SAMPLE_SHOPKIT_FEED + "\n" + incomplete)
+
+    assert [product.name for product in products] == ["Example Product"]
 
 
 @pytest.mark.parametrize(
@@ -323,6 +384,167 @@ def test_shopkit_feed_falls_back_to_jina_reader(
     assert "_watchery=" in requests[-1].full_url
 
 
+SAMPLE_SHOPIFY_PRODUCT_HTML = (
+    '<html><head><script type="application/ld+json">'
+    '{"@context": "https://schema.org", "@type": "Product", '
+    '"name": "Natural Semi-circles", '
+    '"url": "https://example.com/products/natural-semicircles", '
+    '"offers": {"@type": "Offer", '
+    '"availability": "https://schema.org/OutOfStock", '
+    '"price": "54.90", "priceCurrency": "EUR"}}'
+    "</script></head><body></body></html>"
+)
+
+
+def test_shopify_product_html_is_converted_to_restock_metadata() -> None:
+    metadata = stock_proxy_module.parse_shopify_product_html(
+        SAMPLE_SHOPIFY_PRODUCT_HTML,
+        expected_handle="natural-semicircles",
+    )
+
+    assert metadata.name == "Natural Semi-circles"
+    assert metadata.price == 54.9
+    assert metadata.currency == "EUR"
+    assert metadata.availability == "out_of_stock"
+    assert "https://schema.org/OutOfStock" in render_product_html(metadata)
+
+
+def test_shopify_product_is_in_stock_when_any_variant_is_available() -> None:
+    document = SAMPLE_SHOPIFY_PRODUCT_HTML.replace(
+        '"offers": {"@type": "Offer", "availability": "https://schema.org/OutOfStock", '
+        '"price": "54.90", "priceCurrency": "EUR"}',
+        '"offers": ['
+        '{"@type": "Offer", "availability": "https://schema.org/OutOfStock", '
+        '"price": "54.90", "priceCurrency": "EUR"}, '
+        '{"@type": "Offer", "availability": "https://schema.org/InStock", '
+        '"price": "59.90", "priceCurrency": "EUR"}]',
+    )
+
+    metadata = stock_proxy_module.parse_shopify_product_html(document)
+
+    assert metadata.availability == "in_stock"
+    assert metadata.price == 54.9
+    assert "https://schema.org/InStock" in render_product_html(metadata)
+
+
+def test_shopify_product_ignores_other_products_on_the_page() -> None:
+    unrelated = (
+        '<script type="application/ld+json">'
+        '{"@type": "Product", "name": "Recommended Product", '
+        '"url": "https://example.com/products/recommended-product", '
+        '"offers": {"@type": "Offer", '
+        '"availability": "https://schema.org/InStock", '
+        '"price": "9.90", "priceCurrency": "EUR"}}'
+        "</script>"
+    )
+
+    metadata = stock_proxy_module.parse_shopify_product_html(
+        unrelated + SAMPLE_SHOPIFY_PRODUCT_HTML,
+        expected_handle="natural-semicircles",
+    )
+
+    assert metadata.name == "Natural Semi-circles"
+    assert metadata.availability == "out_of_stock"
+
+
+def test_shopify_product_ignores_unparseable_json_ld() -> None:
+    document = (
+        '<script type="application/ld+json">not json</script>'
+        + SAMPLE_SHOPIFY_PRODUCT_HTML
+    )
+
+    metadata = stock_proxy_module.parse_shopify_product_html(document)
+
+    assert metadata.name == "Natural Semi-circles"
+
+
+def test_shopify_product_without_metadata_is_rejected() -> None:
+    with pytest.raises(StockProxyError, match="did not contain Product metadata"):
+        stock_proxy_module.parse_shopify_product_html("<html></html>")
+
+
+def test_product_list_hides_out_of_stock_products() -> None:
+    products = [
+        ProductMetadata(
+            name="Available Board",
+            url="https://example.com/available",
+            price=42.4,
+            currency="EUR",
+            availability="in_stock",
+        ),
+        ProductMetadata(
+            name="Gone Board",
+            url="https://example.com/gone",
+            price=10.0,
+            currency="EUR",
+            availability="out_of_stock",
+        ),
+    ]
+
+    document = stock_proxy_module.render_product_list_html("Example Store", products)
+
+    assert "Available Board" in document
+    assert "Gone Board" not in document
+    assert 'name="watchery-kind" content="product-list"' in document
+    assert "No products in stock." in stock_proxy_module.render_product_list_html(
+        "Example Store", [products[1]]
+    )
+
+
+SAMPLE_WOO_CATEGORY_HTML = """
+<ul class="products columns-4">
+<li class="product type-product post-1 status-publish instock product_cat-grimms">
+  <a href="https://example.com/producto/rainbow/"
+     class="woocommerce-LoopProduct-link woocommerce-loop-product__link">
+    <h2 class="woocommerce-loop-product__title">Plataforma de p&eacute;talos</h2>
+    <span class="price"><span class="woocommerce-Price-amount amount">
+      <bdi>56,35&nbsp;<span class="woocommerce-Price-currencySymbol">&euro;</span></bdi>
+    </span></span>
+  </a>
+</li>
+<li class="product type-product post-2 status-publish outofstock product_cat-grimms">
+  <a href="https://example.com/producto/sold-out/"
+     class="woocommerce-LoopProduct-link woocommerce-loop-product__link">
+    <h2 class="woocommerce-loop-product__title">Agotado</h2>
+    <span class="price"><del><span class="woocommerce-Price-amount amount">
+      <bdi>74,95&nbsp;<span class="woocommerce-Price-currencySymbol">&euro;</span></bdi>
+    </span></del> <ins><span class="woocommerce-Price-amount amount">
+      <bdi>56,35&nbsp;<span class="woocommerce-Price-currencySymbol">&euro;</span></bdi>
+    </span></ins></span>
+  </a>
+</li>
+</ul>
+"""
+
+
+def test_woo_category_products_are_read_from_the_grid() -> None:
+    products = stock_proxy_module.parse_woo_category_html(SAMPLE_WOO_CATEGORY_HTML)
+
+    assert len(products) == 2
+    assert products[0].name == "Plataforma de pétalos"
+    assert products[0].availability == "in_stock"
+    assert products[0].price == 56.35
+    assert products[0].url == "https://example.com/producto/rainbow/"
+    assert products[1].availability == "out_of_stock"
+    assert products[1].price == 56.35
+
+    document = stock_proxy_module.render_product_list_html("Mita", products)
+    assert "Plataforma de pétalos" in document
+    assert "Agotado" not in document
+
+
+def test_woo_category_path_cannot_escape_the_store() -> None:
+    with pytest.raises(StockProxyError, match="Invalid category path"):
+        stock_proxy_module.fetch_woo_category_page("example.com", "../admin")
+
+
+def test_shopify_host_and_handle_are_validated() -> None:
+    with pytest.raises(StockProxyError, match="Invalid Shopify host"):
+        stock_proxy_module.fetch_shopify_product("localhost:5000", "product")
+    with pytest.raises(StockProxyError, match="Invalid product handle"):
+        stock_proxy_module.fetch_shopify_product("example.com", "../product")
+
+
 def test_text_watch_payload_uses_content_filter() -> None:
     config = load_watch_config(ROOT / "config" / "watches.yml")
     watch = next(
@@ -351,12 +573,10 @@ def test_restock_watch_payload_uses_stock_only_mode() -> None:
     assert payload["processor"] == "restock_diff"
     assert payload["fetch_backend"] == "html_requests"
     assert payload["url"] == (
-        "http://host.docker.internal:5055/product/"
-        "bases-retagulares-natural-grimm-s"
+        "http://host.docker.internal:5055/product/bases-retagulares-natural-grimm-s"
     )
     assert payload["link_to_open"] == (
-        "https://loja.ursinhoagalope.pt/product/"
-        "bases-retagulares-natural-grimm-s"
+        "https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s"
     )
     assert payload["processor_config_restock_diff"] == {
         "in_stock_processing": "in_stock_only",
@@ -426,9 +646,7 @@ def test_notification_test_reports_where_messages_went(
 
     assert calls[0][1]["params"] == {"wait": "true"}
     output = capsys.readouterr().out
-    assert (
-        "https://discord.com/channels/guild-1/channel-1/message-1" in output
-    )
+    assert "https://discord.com/channels/guild-1/channel-1/message-1" in output
     fingerprint = send_notifications_module.topic_fingerprint("watchery-topic")
     assert f"topic_fingerprint={fingerprint}" in output
     assert "watchery-topic" not in output
@@ -471,9 +689,7 @@ def test_notification_test_resolves_the_webhook_destination(
         ),
     )
 
-    send_notifications_module.send_both(
-        "Watchery test", "Hello", describe=True
-    )
+    send_notifications_module.send_both("Watchery test", "Hello", describe=True)
 
     output = capsys.readouterr().out
     assert "Discord webhook name='Watchery'" in output

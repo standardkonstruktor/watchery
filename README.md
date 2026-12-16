@@ -16,7 +16,7 @@ be paid for.
 GitHub Actions (scheduled)
   ├─ restore the previous changedetection.io datastore
   ├─ pause restored watches so startup cannot miss a change
-  ├─ start the retailer stock adapter
+  ├─ start the retailer stock adapters
   ├─ start changedetection.io
   ├─ synchronize config/watches.yml through the REST API
   ├─ attach Discord and ntfy destinations from GitHub Secrets
@@ -33,36 +33,59 @@ the next successful check creates a fresh baseline instead of sending a false
 
 ## Current watches
 
-`config/watches.yml` is the source of truth.
+`config/watches.yml` is the source of truth. There are twelve watches: nine
+product restock watches and three text watches.
 
 | Watch | Mode | Fetch | Purpose |
 |---|---|---|---|
 | [Nailland — Coming soon](https://nailland.hu/en/coming-soon) | Text diff | Browser | Notices changes to collection and restock announcements |
-| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | HTTP | Alerts on an out-of-stock → in-stock transition |
+| [Ursinho a Galope — Grimm's rectangular bases](https://loja.ursinhoagalope.pt/product/bases-retagulares-natural-grimm-s) | Restock | Adapter | Alerts on an out-of-stock → in-stock transition |
+| [Cristina Siopa — natural semi-circles](https://cristinasiopa.pt/en/collections/grimms/products/semi-circulos-naturais) | Restock | Adapter | Alerts on a restock |
+| [Cristina Siopa — rainbow semi-circles](https://cristinasiopa.pt/en/collections/grimms/products/semi-circulos-arco-iris) | Restock | Adapter | Alerts on a restock |
+| [Cristina Siopa — rainbow rectangular bases](https://cristinasiopa.pt/en/collections/grimms/products/bases-rectangulares-arco-iris) | Restock | Adapter | Alerts on a restock |
+| [Waldorfshop — nature semi-circles](https://www.waldorfshop.eu/en/p/grimms-nature-semicircles_10001528) | Restock | HTTP | Alerts on a restock |
+| [Mumuchu — rainbow semi-circles](https://www.mumuchu.com/set-11-piezas-de-madera-semicirculos-colores-grimm-s.html) | Restock | HTTP | Alerts on a restock |
+| [Veobio — colored rainbow boards](https://www.veobio.es/products/tablones-de-colores-para-arco-iris-waldorf-grimms) | Restock | Adapter | Alerts on a restock |
+| [Veobio — natural rainbow boards](https://www.veobio.es/products/tablones-de-madera-natural-para-arco-iris-waldorf-grimms) | Restock | Adapter | Alerts on a restock |
+| [Veobio — rainbow semi-circles](https://www.veobio.es/products/semicirculos-arco-iris-waldorf) | Restock | Adapter | Alerts on a restock |
+| [Bosque Feliz — Grimm's listing](https://www.bosquefeliz.pt/brand/grimm-s?order_by=price_desc) | Text diff | Adapter | Alerts when a new Grimm's product is in stock |
+| [El Espacio de Mita — Grimm's category](https://elespaciodemita.es/categoria-producto/juguetes/grimms/?orderby=price-desc) | Text diff | Adapter | Alerts when a new Grimm's product is in stock |
 
-Both pages contain their meaningful content in the initial server response.
 Nailland blocks ordinary requests from GitHub-hosted runner IP addresses, so
 its watch uses a Chrome service inside GitHub Actions and is restricted to the
 page heading and article body. This avoids login forms, carts, menus, footer
 content, and rotating Drupal values.
 
-The shop's canonical product hostname has intermittent connection failures
-from GitHub-hosted runners. The monitor therefore reads the shop's public
-Shopkit agent feed and converts its price and availability fields into JSON-LD
-with a small local adapter. If the direct route to Shopkit is blocked, the
-adapter tries independent reader routes (cors.dev, Jina Reader with caching
-disabled, and Firecrawl with caching disabled). Every route receives a
-unique public URL token, preventing an intermediary from hiding a stock
-transition behind stale cached content. changedetection.io's restock processor
-can then compare those fields normally, including every later out-of-stock →
-in-stock transition. The adapter runs on the runner host and is reached
-through Docker's host gateway; changedetection.io explicitly allows that
-private address because all external watch and notification destinations
-remain fixed by the versioned configuration and Secrets. `link_to_open` keeps
+### Retailer adapter
+
+Several shops are difficult to read directly from a runner. A small local
+adapter, `scripts/stock_proxy.py`, runs on the runner host and is reached
+through Docker's host gateway:
+
+- **Shopkit** shops expose a public agent search feed but put their HTML brand
+  pages behind a JavaScript challenge. The adapter reads the feed, adds a unique
+  cache-busting token, and converts one product (Ursinho a Galope) or a whole
+  brand search (Bosque Feliz) into a stable page.
+- **Shopify** product pages can be rate limited for some addresses. The adapter
+  reads the product's JSON-LD and retries through independent routes
+  (cors.dev and Jina Reader with caching disabled) when the direct route fails.
+- **WooCommerce** category pages are parsed from their product grid, because
+  the store's JSON API is intermittently unavailable. Only the name, price,
+  stock class, and link are kept.
+
+Restock watches receive JSON-LD with the product's price and availability, so
+changedetection.io's restock processor compares stock transitions normally,
+including every later out-of-stock → in-stock transition. `link_to_open` keeps
 the notification link on the original product page.
 
-The first check establishes a baseline and does not notify. A later
-out-of-stock → in-stock transition on the product does notify.
+The two listing watches render only products that are currently in stock and
+use `filter_text_removed: false`. A product selling out is therefore silent,
+while a newly available product (or a price change) produces a notification.
+
+A failing route is never treated as stock: the adapter returns an error instead
+of inventing an availability value, and the run report and Discord/ntfy error
+message identify the watch. The first check of any watch establishes a baseline
+and does not notify.
 
 ## One-time GitHub setup
 
@@ -136,7 +159,7 @@ literal webhook or topic value.
 2. Enable **Send notification test through Discord and ntfy**.
 3. Run it.
 4. Confirm that one Discord message and one ntfy notification arrive.
-5. Confirm the job summary shows the two watches without errors.
+5. Confirm the job summary shows every watch without errors.
 
 The scheduled run starts automatically at the next `07` or `37` minute between
 08:00 and 22:59 Dublin time. GitHub schedules are best-effort: a run can be

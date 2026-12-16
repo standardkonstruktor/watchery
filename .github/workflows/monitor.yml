@@ -96,9 +96,18 @@ jobs:
             > "$RUN_STATE_DIR/stock-proxy.log" 2>&1 &
           echo "$!" > "$RUN_STATE_DIR/stock-proxy.pid"
 
+          nohup python scripts/stock_proxy.py \
+            --host 0.0.0.0 \
+            --port 5056 \
+            --shop-origin https://bosquefeliz.shopk.it \
+            --canonical-host www.bosquefeliz.pt \
+            > "$RUN_STATE_DIR/stock-proxy-bosque.log" 2>&1 &
+          echo "$!" > "$RUN_STATE_DIR/stock-proxy-bosque.pid"
+
           ready=false
           for _ in $(seq 1 20); do
-            if curl --fail --silent http://127.0.0.1:5055/healthz >/dev/null; then
+            if curl --fail --silent http://127.0.0.1:5055/healthz >/dev/null \
+              && curl --fail --silent http://127.0.0.1:5056/healthz >/dev/null; then
               ready=true
               break
             fi
@@ -106,24 +115,39 @@ jobs:
           done
           if [ "$ready" != "true" ]; then
             cat "$RUN_STATE_DIR/stock-proxy.log" >&2
+            cat "$RUN_STATE_DIR/stock-proxy-bosque.log" >&2
             exit 1
           fi
 
-          if ! curl --fail --silent --show-error \
-            --retry 1 \
-            --retry-all-errors \
-            --max-time 240 \
-            http://127.0.0.1:5055/product/bases-retagulares-natural-grimm-s \
-            > "$RUN_STATE_DIR/stock-probe.html"; then
-            cat "$RUN_STATE_DIR/stock-proxy.log" >&2
-            exit 1
-          fi
-          if ! grep -q '"availability": "https://schema.org/' \
-            "$RUN_STATE_DIR/stock-probe.html"; then
-            cat "$RUN_STATE_DIR/stock-proxy.log" >&2
-            echo "The retailer stock adapter did not return product metadata" >&2
-            exit 1
-          fi
+          # A single unavailable vendor must not stop the other watches from
+          # checking. Each probe warns and the run report surfaces watch errors.
+          probe() {
+            label="$1"
+            url="$2"
+            pattern="$3"
+            if curl --fail --silent --show-error \
+              --max-time 100 \
+              "$url" > "$RUN_STATE_DIR/stock-probe.html" \
+              && grep -q "$pattern" "$RUN_STATE_DIR/stock-probe.html"; then
+              echo "Stock adapter OK: $label"
+            else
+              echo "WARNING: stock adapter check failed: $label" >&2
+              cat "$RUN_STATE_DIR/stock-proxy.log" >&2
+              cat "$RUN_STATE_DIR/stock-proxy-bosque.log" >&2
+            fi
+          }
+          probe "Ursinho a Galope" \
+            "http://127.0.0.1:5055/product/bases-retagulares-natural-grimm-s" \
+            '"availability": "https://schema.org/'
+          probe "Shopify" \
+            "http://127.0.0.1:5055/shopify/cristinasiopa.pt/product/semi-circulos-naturais" \
+            '"availability": "https://schema.org/'
+          probe "WooCommerce" \
+            "http://127.0.0.1:5055/woo/elespaciodemita.es/page/categoria-producto/juguetes/grimms" \
+            'name="watchery-kind" content="product-list"'
+          probe "Shopkit brand" \
+            "http://127.0.0.1:5056/search/grimm-s?contains=grimm" \
+            'name="watchery-kind" content="product-list"'
 
       - name: Start changedetection.io
         run: docker compose up -d
@@ -188,10 +212,11 @@ jobs:
       - name: Stop retailer stock adapter
         if: always()
         run: |
-          if [ -f "$RUN_STATE_DIR/stock-proxy.pid" ]; then
-            proxy_pid="$(cat "$RUN_STATE_DIR/stock-proxy.pid")"
-            kill "$proxy_pid" 2>/dev/null || true
-          fi
+          for pid_file in stock-proxy.pid stock-proxy-bosque.pid; do
+            if [ -f "$RUN_STATE_DIR/$pid_file" ]; then
+              kill "$(cat "$RUN_STATE_DIR/$pid_file")" 2>/dev/null || true
+            fi
+          done
 
       - name: Remove credentials from persisted state
         if: always()
