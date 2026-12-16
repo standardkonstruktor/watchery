@@ -173,7 +173,8 @@ watches:
     # Shopkit serves its HTML brand page behind a JavaScript challenge. The
     # adapter reads the same catalogue through Shopkit's public agent search
     # feed and lists only in-stock products, so removals stay silent and new
-    # stock is reported.
+    # stock is reported. Prices are intentionally absent: this watch follows
+    # availability only, not price changes.
     url: http://host.docker.internal:5056/search/grimm-s?contains=grimm
     link_to_open: https://www.bosquefeliz.pt/brand/grimm-s?order_by=price_desc
     mode: text
@@ -183,6 +184,8 @@ watches:
     title: El Espacio de Mita - Grimm's category
     # The adapter reads the WooCommerce product grid directly (the store's
     # JSON API is intermittently unavailable) and lists only in-stock products.
+    # Prices are intentionally absent: this watch follows availability only,
+    # not price changes.
     url: http://host.docker.internal:5055/woo/elespaciodemita.es/page/categoria-producto/juguetes/grimms
     link_to_open: https://elespaciodemita.es/categoria-producto/juguetes/grimms/?orderby=price-desc
     mode: text

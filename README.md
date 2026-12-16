@@ -78,9 +78,17 @@ changedetection.io's restock processor compares stock transitions normally,
 including every later out-of-stock → in-stock transition. `link_to_open` keeps
 the notification link on the original product page.
 
-The two listing watches render only products that are currently in stock and
-use `filter_text_removed: false`. A product selling out is therefore silent,
-while a newly available product (or a price change) produces a notification.
+The two listing watches render only products that are currently in stock, with
+no prices in the compared text, and use `filter_text_removed: false`. A product
+selling out is therefore silent, and a newly available product produces a
+notification. Price changes never notify: the restock watches set
+`follow_price_changes: false`, and the listing text deliberately omits prices.
+
+If the adapter's output format changes, a watch would otherwise see the format
+change as a page change. Re-baseline the affected watches without notifying by
+opening **Actions → Monitor watches → Run workflow** and entering their ids in
+**Re-baseline these comma-separated watch ids without notifying** (for example
+`bosquefeliz-grimms-brand,espaciodemita-grimms-category`).
 
 A failing route is never treated as stock: the adapter returns an error instead
 of inventing an availability value, and the run report and Discord/ntfy error

@@ -808,7 +808,12 @@ def render_product_list_html(
     *,
     only_in_stock: bool = True,
 ) -> str:
-    """Render a stable product list for a text-diff watch."""
+    """Render a stable product list for a text-diff watch.
+
+    Only the set of in-stock products is rendered. Prices are deliberately
+    omitted: these watches exist to notice stock, not to follow price changes,
+    and a price in the text would turn every price update into an alert.
+    """
     selected = sorted(
         (product for product in products if product.in_stock or not only_in_stock),
         key=lambda product: (product.name.casefold(), product.url),
@@ -816,9 +821,7 @@ def render_product_list_html(
     if selected:
         lines: list[str] = []
         for product in selected:
-            label = html.escape(
-                f"{product.name} — {product.price:.2f} {product.currency}"
-            )
+            label = html.escape(product.name)
             if product.url:
                 href = html.escape(product.url, quote=True)
                 label = f'<a href="{href}">{label}</a>'

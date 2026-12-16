@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      reset_watch_ids:
+        description: Re-baseline these comma-separated watch ids without notifying
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: watchery-monitor
@@ -169,11 +174,21 @@ jobs:
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          RESET_WATCH_IDS: ${{ inputs.reset_watch_ids }}
         run: |
+          reset_args=()
+          IFS=',' read -ra reset_ids <<< "${RESET_WATCH_IDS:-}"
+          for watch_id in "${reset_ids[@]}"; do
+            watch_id="${watch_id//[[:space:]]/}"
+            if [ -n "$watch_id" ]; then
+              reset_args+=(--reset-id "$watch_id")
+            fi
+          done
           python scripts/sync_watches.py \
             --config config/watches.yml \
             --datastore "$DATASTORE_DIR" \
-            --state "$RUN_STATE_DIR/run-state.json"
+            --state "$RUN_STATE_DIR/run-state.json" \
+            ${reset_args[@]+"${reset_args[@]}"}
 
       - name: Send notification test
         id: notification_test

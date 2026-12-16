@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import send_notifications as send_notifications_module  # noqa: E402
 import stock_proxy as stock_proxy_module  # noqa: E402
+import sync_watches as sync_watches_module  # noqa: E402
 import wait_for_checks as wait_for_checks_module  # noqa: E402
 from needs_browser import needs_browser  # noqa: E402
 from prepare_datastore import prepare_datastore  # noqa: E402
@@ -67,6 +68,95 @@ def test_adapter_watch_urls_match_adapter_routes() -> None:
         assert any(re.fullmatch(pattern, url) for pattern in patterns), (
             f"Unknown adapter route: {url}"
         )
+
+
+LISTING_WATCH_URL = "http://host.docker.internal:5055/woo/example.com/page/grimms"
+
+
+def listing_config() -> dict[str, object]:
+    return {
+        "version": 1,
+        "defaults": {},
+        "watches": [
+            {
+                "id": "example-listing",
+                "title": "Example listing",
+                "url": LISTING_WATCH_URL,
+                "mode": "text",
+                "filter_text_removed": False,
+            }
+        ],
+    }
+
+
+class FakeChangedetection:
+    """Minimal API double for the watch synchronization tests."""
+
+    def __init__(self) -> None:
+        self.watches = {
+            "watch-1": {
+                "url": LISTING_WATCH_URL,
+                "title": "Example listing",
+                "check_count": 7,
+                "last_changed": 0,
+            }
+        }
+        self.deleted: list[str] = []
+        self.next_uuid = 2
+
+    def get(self, path: str, **_kwargs: object) -> dict[str, object]:
+        if path == "watch":
+            return {uuid: dict(watch) for uuid, watch in self.watches.items()}
+        return dict(self.watches[path.split("/", 1)[1]])
+
+    def post(self, _path: str, json_body=None, **_kwargs: object) -> dict[str, str]:
+        uuid = f"watch-{self.next_uuid}"
+        self.next_uuid += 1
+        self.watches[uuid] = {
+            "url": (json_body or {}).get("url", ""),
+            "title": (json_body or {}).get("title", ""),
+            "check_count": 0,
+            "last_changed": 0,
+        }
+        return {"uuid": uuid}
+
+    def put(self, path: str, json_body=None, **_kwargs: object) -> None:
+        self.watches[path.split("/", 1)[1]].update(json_body or {})
+
+    def delete(self, path: str, **_kwargs: object) -> None:
+        uuid = path.split("/", 1)[1]
+        self.deleted.append(uuid)
+        del self.watches[uuid]
+
+
+def test_sync_watches_keeps_existing_baselines_by_default() -> None:
+    api = FakeChangedetection()
+
+    state = sync_watches_module.sync_watches(api, listing_config(), [], [])
+
+    assert api.deleted == []
+    assert state["created"] == 0
+    assert state["updated"] == 1
+    assert state["watches"]["watch-1"]["check_count_before"] == 7
+
+
+def test_sync_watches_can_reset_a_baseline() -> None:
+    api = FakeChangedetection()
+
+    state = sync_watches_module.sync_watches(
+        api,
+        listing_config(),
+        [],
+        [],
+        reset_ids={"example-listing"},
+    )
+
+    assert api.deleted == ["watch-1"]
+    assert state["deleted"] == 1
+    assert state["created"] == 1
+    (new_uuid,) = state["watches"]
+    assert new_uuid != "watch-1"
+    assert state["watches"][new_uuid]["check_count_before"] == 0
 
 
 SAMPLE_SHOPKIT_FEED = """# Search results for: "example-product"
@@ -488,6 +578,27 @@ def test_product_list_hides_out_of_stock_products() -> None:
     assert 'name="watchery-kind" content="product-list"' in document
     assert "No products in stock." in stock_proxy_module.render_product_list_html(
         "Example Store", [products[1]]
+    )
+
+
+def test_product_list_does_not_track_price_changes() -> None:
+    def board(price: float) -> ProductMetadata:
+        return ProductMetadata(
+            name="Rainbow Board",
+            url="https://example.com/rainbow-board",
+            price=price,
+            currency="EUR",
+            availability="in_stock",
+        )
+
+    document = stock_proxy_module.render_product_list_html(
+        "Example Store", [board(42.4)]
+    )
+
+    assert "Rainbow Board" in document
+    assert "42.40" not in document
+    assert document == stock_proxy_module.render_product_list_html(
+        "Example Store", [board(39.9)]
     )
 
 

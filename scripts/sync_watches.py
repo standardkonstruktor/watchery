@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from watchery_common import (  # noqa: E402
     ChangedetectionApi,
+    ConfigError,
     WatcheryError,
     api_from_environment,
     build_watch_payload,
@@ -28,11 +29,13 @@ def sync_watches(
     config: dict[str, Any],
     notification_urls: list[str],
     sensitive_values: list[str],
+    reset_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     current_list = api.get("watch", sensitive_values=sensitive_values)
     if not isinstance(current_list, dict):
         raise WatcheryError("The changedetection.io watch list response was invalid")
 
+    reset_ids = reset_ids or set()
     desired = config["watches"]
     desired_by_url = {watch["url"]: watch for watch in desired}
     current_by_url = {
@@ -49,6 +52,14 @@ def sync_watches(
     for url, watch in desired_by_url.items():
         payload = build_watch_payload(watch, config["defaults"], notification_urls)
         existing = current_by_url.get(url)
+        if existing and watch["id"] in reset_ids:
+            # Deleting and recreating the watch starts from a fresh baseline.
+            # This is how a change to the adapter's output format is deployed
+            # without the format change itself looking like a page change.
+            api.delete(f"watch/{existing[0]}", sensitive_values=sensitive_values)
+            current_by_url.pop(url, None)
+            existing = None
+            deleted += 1
         if existing:
             uuid, summary = existing
             try:
@@ -133,6 +144,16 @@ def main() -> int:
     parser.add_argument("--datastore", type=Path)
     parser.add_argument("--state", type=Path)
     parser.add_argument(
+        "--reset-id",
+        action="append",
+        default=[],
+        metavar="WATCH_ID",
+        help=(
+            "Delete and recreate this watch so it starts from a fresh baseline "
+            "without notifying. May be given more than once."
+        ),
+    )
+    parser.add_argument(
         "--validate-only",
         action="store_true",
         help=(
@@ -142,6 +163,10 @@ def main() -> int:
     args = parser.parse_args()
 
     config = load_watch_config(args.config)
+    configured_ids = {watch["id"] for watch in config["watches"]}
+    unknown = sorted(set(args.reset_id) - configured_ids)
+    if unknown:
+        raise ConfigError("Unknown --reset-id watch id(s): " + ", ".join(unknown))
     if args.validate_only:
         for watch in config["watches"]:
             build_watch_payload(watch, config["defaults"], [])
@@ -172,7 +197,13 @@ def main() -> int:
     api, api_sensitive_values = api_from_environment(args.datastore)
     sensitive_values.extend(api_sensitive_values)
 
-    state = sync_watches(api, config, notification_urls, sensitive_values)
+    state = sync_watches(
+        api,
+        config,
+        notification_urls,
+        sensitive_values,
+        reset_ids=set(args.reset_id),
+    )
     write_json_atomic(args.state, state)
     print(
         f"Synchronized {len(state['watches'])} watch(es): "
