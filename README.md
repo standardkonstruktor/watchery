@@ -95,6 +95,26 @@ of inventing an availability value, and the run report and Discord/ntfy error
 message identify the watch. The first check of any watch establishes a baseline
 and does not notify.
 
+### Timing and failures
+
+Every adapter request runs under a **30-second budget** (`--budget-seconds`),
+split across the fallback routes, with at most 12 seconds per upstream attempt.
+When the budget is spent the adapter answers immediately with a timeout error,
+so a slow shop is reported as a failed watch instead of a request that
+changedetection.io has to abandon. changedetection.io's own request timeout is
+raised from 45 to 90 seconds before the service starts, which gives the
+fallback routes room to work.
+
+Successful upstream answers are cached for five minutes, so the workflow's
+health probe and the changedetection.io check share a single fetch of each shop
+and the check is answered instantly.
+
+The health probes use the same 35-second limit as the adapter budget and only
+warn: one unavailable shop never stops the other watches from being checked.
+When a watch does fail, the Discord and ntfy error message names the watch,
+its URL, the error, the time of its last successful check, and links to the
+failing GitHub Actions run.
+
 ## One-time GitHub setup
 
 The repository is intended to be public so that standard hosted runners remain

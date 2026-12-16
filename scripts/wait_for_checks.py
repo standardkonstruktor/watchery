@@ -173,6 +173,7 @@ def wait_for_checks(
                 "changed": last_changed > last_changed_before,
                 "last_changed": last_changed,
                 "last_checked": detail.get("last_checked"),
+                "last_successful_check": watch_state.get("last_checked_before") or 0,
                 "check_count": detail.get("check_count"),
                 "error": error,
                 "fetch_error": fetch_error,

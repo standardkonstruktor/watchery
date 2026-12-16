@@ -24,6 +24,14 @@ from watchery_common import (  # noqa: E402
 )
 
 
+def _as_epoch(value: Any) -> int:
+    """Return a timestamp as an integer, treating unusable values as zero."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def sync_watches(
     api: ChangedetectionApi,
     config: dict[str, Any],
@@ -67,8 +75,9 @@ def sync_watches(
             except WatcheryError:
                 detail = summary
             baselines[uuid] = {
-                "check_count": int(detail.get("check_count") or 0),
-                "last_changed": int(detail.get("last_changed") or 0),
+                "check_count": _as_epoch(detail.get("check_count")),
+                "last_changed": _as_epoch(detail.get("last_changed")),
+                "last_checked": _as_epoch(detail.get("last_checked")),
             }
             api.put(
                 f"watch/{uuid}",
@@ -95,7 +104,7 @@ def sync_watches(
                 json_body=payload,
                 sensitive_values=sensitive_values,
             )
-            baselines[uuid] = {"check_count": 0, "last_changed": 0}
+            baselines[uuid] = {"check_count": 0, "last_changed": 0, "last_checked": 0}
             created += 1
 
     for url, (uuid, _summary) in current_by_url.items():
@@ -116,7 +125,9 @@ def sync_watches(
         if url not in configured:
             continue
         detail = api.get(f"watch/{uuid}", sensitive_values=sensitive_values)
-        baseline = baselines.get(uuid, {"check_count": 0, "last_changed": 0})
+        baseline = baselines.get(
+            uuid, {"check_count": 0, "last_changed": 0, "last_checked": 0}
+        )
         watch_state[uuid] = {
             "id": configured[url].get("id"),
             "title": detail.get("title")
@@ -126,6 +137,7 @@ def sync_watches(
             "mode": configured[url].get("mode", "text"),
             "check_count_before": baseline["check_count"],
             "last_changed_before": baseline["last_changed"],
+            "last_checked_before": baseline.get("last_checked", 0),
         }
 
     return {

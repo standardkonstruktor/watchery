@@ -98,12 +98,14 @@ jobs:
           nohup python scripts/stock_proxy.py \
             --host 0.0.0.0 \
             --port 5055 \
+            --budget-seconds 30 \
             > "$RUN_STATE_DIR/stock-proxy.log" 2>&1 &
           echo "$!" > "$RUN_STATE_DIR/stock-proxy.pid"
 
           nohup python scripts/stock_proxy.py \
             --host 0.0.0.0 \
             --port 5056 \
+            --budget-seconds 30 \
             --shop-origin https://bosquefeliz.shopk.it \
             --canonical-host www.bosquefeliz.pt \
             > "$RUN_STATE_DIR/stock-proxy-bosque.log" 2>&1 &
@@ -126,17 +128,20 @@ jobs:
 
           # A single unavailable vendor must not stop the other watches from
           # checking. Each probe warns and the run report surfaces watch errors.
+          # The probe timeout stays below changedetection.io's request timeout
+          # (90 seconds), so a probe warning predicts what a check will see.
           probe() {
             label="$1"
             url="$2"
             pattern="$3"
+            started="$(date +%s)"
             if curl --fail --silent --show-error \
-              --max-time 100 \
+              --max-time 35 \
               "$url" > "$RUN_STATE_DIR/stock-probe.html" \
               && grep -q "$pattern" "$RUN_STATE_DIR/stock-probe.html"; then
-              echo "Stock adapter OK: $label"
+              echo "Stock adapter OK: $label ($(( $(date +%s) - started ))s)"
             else
-              echo "WARNING: stock adapter check failed: $label" >&2
+              echo "WARNING: stock adapter check failed: $label ($(( $(date +%s) - started ))s)" >&2
               cat "$RUN_STATE_DIR/stock-proxy.log" >&2
               cat "$RUN_STATE_DIR/stock-proxy-bosque.log" >&2
             fi

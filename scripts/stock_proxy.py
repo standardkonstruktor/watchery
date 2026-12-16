@@ -8,6 +8,7 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -23,6 +24,15 @@ CORS_DEV_ORIGIN = "https://proxy.cors.dev/"
 FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
 JINA_READER_ORIGIN = "https://r.jina.ai/"
 MAX_UPSTREAM_BYTES = 2 * 1024 * 1024
+# changedetection.io gives up on a watch after 45-90 seconds. The adapter must
+# always answer well before that, otherwise the watch is recorded as failed
+# instead of the upstream shop being retried through the next route.
+REQUEST_BUDGET_SECONDS = 30.0
+UPSTREAM_ATTEMPT_SECONDS = 12.0
+# The workflow's probe and the changedetection.io check ask for the same page
+# minutes apart. A short-lived cache of successful answers keeps both of them
+# on one upstream fetch and makes the check answer instantly.
+CACHE_TTL_SECONDS = 300.0
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/153.0.0.0 Safari/537.36"
@@ -57,6 +67,10 @@ class StockProxyError(RuntimeError):
     """Raised when the upstream feed cannot be converted into product metadata."""
 
 
+class StockProxyTimeout(StockProxyError):
+    """Raised when the request budget runs out before an answer is ready."""
+
+
 @dataclass(frozen=True)
 class ProductMetadata:
     name: str
@@ -68,6 +82,66 @@ class ProductMetadata:
     @property
     def in_stock(self) -> bool:
         return self.availability == "in_stock"
+
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[str, tuple[float, str]] = {}
+
+
+def _deadline(seconds: float | None = None) -> float:
+    """Return the monotonic timestamp at which a request must be abandoned."""
+    budget = REQUEST_BUDGET_SECONDS if seconds is None else seconds
+    return time.monotonic() + budget
+
+
+def _attempt_timeout(deadline: float | None, cap: float) -> float:
+    """Return the timeout for the next attempt, bounded by the deadline."""
+    if deadline is None:
+        return cap
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.5:
+        raise StockProxyTimeout(
+            "The adapter time budget was exhausted before the answer was ready"
+        )
+    return min(cap, remaining)
+
+
+def _retry_delay(attempt: int, deadline: float | None) -> float:
+    """Return a retry delay that still leaves room inside the deadline."""
+    delay = float(attempt + 1)
+    if deadline is not None and deadline - time.monotonic() <= delay:
+        return 0.0
+    return delay
+
+
+def _cache_get(key: str) -> str | None:
+    """Return a cached upstream body that is still fresh enough to use."""
+    with _CACHE_LOCK:
+        entry = _CACHE.get(key)
+        if entry is None:
+            return None
+        expires_at, body = entry
+        if expires_at <= time.monotonic():
+            _CACHE.pop(key, None)
+            return None
+        return body
+
+
+def _cache_put(key: str, body: str, ttl: float | None = None) -> None:
+    """Remember a successful upstream body so a repeated request is instant."""
+    lifetime = CACHE_TTL_SECONDS if ttl is None else ttl
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        for cached_key, (expires_at, _cached_body) in list(_CACHE.items()):
+            if expires_at <= now:
+                _CACHE.pop(cached_key, None)
+        _CACHE[key] = (now + lifetime, body)
+
+
+def _cache_clear() -> None:
+    """Drop every cached upstream body."""
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _normalise_availability(raw_value: str) -> str:
@@ -240,12 +314,22 @@ def render_product_html(metadata: ProductMetadata) -> str:
 """
 
 
-def _fetch_text(request: Request, timeout: int, attempts: int = 3) -> str:
-    """Fetch a text response, retrying only transient network failures."""
+def _fetch_text(
+    request: Request,
+    timeout: float,
+    attempts: int = 3,
+    deadline: float | None = None,
+) -> str:
+    """Fetch a text response, retrying only transient network failures.
+
+    Every attempt is bounded by the request deadline, so a slow upstream
+    cannot make changedetection.io time out before the adapter answers.
+    """
     last_error: Exception | None = None
     for attempt in range(attempts):
+        attempt_timeout = _attempt_timeout(deadline, timeout)
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with urlopen(request, timeout=attempt_timeout) as response:
                 raw_body = response.read(MAX_UPSTREAM_BYTES + 1)
             if len(raw_body) > MAX_UPSTREAM_BYTES:
                 raise StockProxyError("The upstream feed response was too large")
@@ -262,12 +346,16 @@ def _fetch_text(request: Request, timeout: int, attempts: int = 3) -> str:
             if exc.code < 500 or exc.code >= 600:
                 break
             if attempt < attempts - 1:
-                time.sleep(attempt + 1)
+                time.sleep(_retry_delay(attempt, deadline))
         except (URLError, TimeoutError, OSError, UnicodeError) as exc:
             last_error = exc
             if attempt < attempts - 1:
-                time.sleep(attempt + 1)
+                time.sleep(_retry_delay(attempt, deadline))
 
+    if deadline is not None and deadline - time.monotonic() <= 0:
+        raise StockProxyTimeout(
+            "The adapter time budget was exhausted before the answer was ready"
+        )
     raise StockProxyError(
         f"Could not fetch the upstream feed: {last_error}"
     ) from last_error
@@ -344,8 +432,10 @@ def _jina_search_request(target: str) -> Request:
     )
 
 
-def _fetch_firecrawl_markdown(request: Request, timeout: int) -> str:
-    response = _fetch_text(request, timeout, attempts=1)
+def _fetch_firecrawl_markdown(
+    request: Request, timeout: float, deadline: float | None = None
+) -> str:
+    response = _fetch_text(request, timeout, attempts=1, deadline=deadline)
     try:
         payload = json.loads(response)
     except json.JSONDecodeError as exc:
@@ -381,7 +471,11 @@ def _fetch_firecrawl_markdown(request: Request, timeout: int) -> str:
 
 
 def _feed_providers(
-    target: str, canonical_host: str, timeout: int
+    target: str,
+    canonical_host: str,
+    timeout: float,
+    deadline: float | None = None,
+    attempts: int = 2,
 ) -> tuple[tuple[str, Callable[[], str]], ...]:
     """Return the independent network routes for a Shopkit agent feed."""
     return (
@@ -390,7 +484,8 @@ def _feed_providers(
             lambda: _fetch_text(
                 _direct_search_request(target, canonical_host),
                 timeout,
-                attempts=2,
+                attempts=attempts,
+                deadline=deadline,
             ),
         ),
         (
@@ -398,7 +493,8 @@ def _feed_providers(
             lambda: _fetch_text(
                 _cors_dev_search_request(target),
                 timeout,
-                attempts=2,
+                attempts=attempts,
+                deadline=deadline,
             ),
         ),
         (
@@ -406,7 +502,8 @@ def _feed_providers(
             lambda: _fetch_text(
                 _jina_search_request(target),
                 timeout,
-                attempts=2,
+                attempts=attempts,
+                deadline=deadline,
             ),
         ),
         (
@@ -414,6 +511,7 @@ def _feed_providers(
             lambda: _fetch_firecrawl_markdown(
                 _firecrawl_search_request(target),
                 timeout,
+                deadline=deadline,
             ),
         ),
     )
@@ -422,12 +520,18 @@ def _feed_providers(
 def fetch_search_feed(
     shop_origin: str,
     handle: str,
-    timeout: int = 30,
+    timeout: float = UPSTREAM_ATTEMPT_SECONDS,
     canonical_host: str = DEFAULT_CANONICAL_HOST,
+    deadline: float | None = None,
 ) -> str:
     """Fetch a fresh Shopkit feed through independent network routes."""
     if not HANDLE_PATTERN.fullmatch(handle):
         raise StockProxyError("Invalid product handle")
+
+    cache_key = f"feed:{shop_origin}:{handle.lower()}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
 
     # The same unique token is used for all routes in this attempt. It prevents
     # Shopkit or a reader/proxy from returning an older stock transition from
@@ -436,14 +540,17 @@ def fetch_search_feed(
     target = _search_target(shop_origin, handle, str(time.time_ns()))
     errors: list[str] = []
 
-    for provider, fetch in _feed_providers(target, canonical_host, timeout):
+    for provider, fetch in _feed_providers(target, canonical_host, timeout, deadline):
         try:
             feed = fetch()
             # A route can occasionally return an HTTP 200 challenge page or an
             # unrelated product. Treat that as a failed route and try the next
             # independent source instead of accepting the wrong stock state.
             parse_search_feed(feed, expected_handle=handle)
+            _cache_put(cache_key, feed)
             return feed
+        except StockProxyTimeout:
+            raise
         except StockProxyError as exc:
             errors.append(f"{provider}: {exc}")
 
@@ -456,19 +563,34 @@ def fetch_search_feed(
 def fetch_search_products(
     shop_origin: str,
     query: str,
-    timeout: int = 30,
+    timeout: float = UPSTREAM_ATTEMPT_SECONDS,
     canonical_host: str = DEFAULT_CANONICAL_HOST,
+    deadline: float | None = None,
 ) -> list[ProductMetadata]:
     """Fetch every product matching a Shopkit brand or text query."""
     if not SEARCH_QUERY_PATTERN.fullmatch(query):
         raise StockProxyError("Invalid search query")
 
+    cache_key = f"search:{shop_origin}:{query.lower()}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        products = parse_search_products(cached)
+        if products:
+            return products
+
     target = _search_target(shop_origin, query, str(time.time_ns()))
     errors: list[str] = []
 
-    for provider, fetch in _feed_providers(target, canonical_host, timeout):
+    for provider, fetch in _feed_providers(
+        target, canonical_host, timeout, deadline, attempts=1
+    ):
         try:
-            return parse_search_products(fetch())
+            feed = fetch()
+            products = parse_search_products(feed)
+            _cache_put(cache_key, feed)
+            return products
+        except StockProxyTimeout:
+            raise
         except StockProxyError as exc:
             errors.append(f"{provider}: {exc}")
 
@@ -631,7 +753,8 @@ def _jina_html_request(target: str) -> Request:
 def fetch_shopify_product(
     host: str,
     handle: str,
-    timeout: int = 30,
+    timeout: float = UPSTREAM_ATTEMPT_SECONDS,
+    deadline: float | None = None,
 ) -> ProductMetadata:
     """Read a Shopify product through independent network routes."""
     host = host.lower()
@@ -641,27 +764,56 @@ def fetch_shopify_product(
         raise StockProxyError("Invalid product handle")
 
     product_url = f"https://{host}/products/{handle}"
+    cache_key = f"shopify:{host}:{handle.lower()}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return parse_shopify_product_html(
+            cached,
+            expected_handle=handle,
+            product_url=product_url,
+        )
+
     target = f"{product_url}?_watchery={time.time_ns()}"
     providers: tuple[tuple[str, Callable[[], str]], ...] = (
-        ("Shopify", lambda: _fetch_text(_page_request(target), timeout, attempts=2)),
+        (
+            "Shopify",
+            lambda: _fetch_text(
+                _page_request(target), timeout, attempts=2, deadline=deadline
+            ),
+        ),
         (
             "cors.dev",
-            lambda: _fetch_text(_cors_dev_page_request(target), timeout, attempts=2),
+            lambda: _fetch_text(
+                _cors_dev_page_request(target),
+                timeout,
+                attempts=1,
+                deadline=deadline,
+            ),
         ),
         (
             "Jina Reader",
-            lambda: _fetch_text(_jina_html_request(target), timeout, attempts=2),
+            lambda: _fetch_text(
+                _jina_html_request(target),
+                timeout,
+                attempts=1,
+                deadline=deadline,
+            ),
         ),
     )
     errors: list[str] = []
 
     for provider, fetch in providers:
         try:
-            return parse_shopify_product_html(
-                fetch(),
+            body = fetch()
+            metadata = parse_shopify_product_html(
+                body,
                 expected_handle=handle,
                 product_url=product_url,
             )
+            _cache_put(cache_key, body)
+            return metadata
+        except StockProxyTimeout:
+            raise
         except StockProxyError as exc:
             errors.append(f"{provider}: {exc}")
 
@@ -762,7 +914,8 @@ def parse_woo_category_html(html_text: str) -> list[ProductMetadata]:
 def fetch_woo_category_page(
     host: str,
     subpath: str,
-    timeout: int = 30,
+    timeout: float = UPSTREAM_ATTEMPT_SECONDS,
+    deadline: float | None = None,
 ) -> list[ProductMetadata]:
     """Read a WooCommerce category page through independent network routes."""
     host = host.lower()
@@ -772,27 +925,53 @@ def fetch_woo_category_page(
     if not WOO_PATH_PATTERN.fullmatch(subpath) or ".." in subpath:
         raise StockProxyError("Invalid category path")
 
+    cache_key = f"woo:{host}:{subpath.lower()}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        cached_products = parse_woo_category_html(cached)
+        if cached_products:
+            return cached_products
+
     page_url = f"https://{host}/{subpath}"
     target = f"{page_url}?_watchery={time.time_ns()}"
     providers: tuple[tuple[str, Callable[[], str]], ...] = (
-        ("Shop", lambda: _fetch_text(_page_request(target), timeout, attempts=2)),
+        (
+            "Shop",
+            lambda: _fetch_text(
+                _page_request(target), timeout, attempts=1, deadline=deadline
+            ),
+        ),
         (
             "cors.dev",
-            lambda: _fetch_text(_cors_dev_page_request(target), timeout, attempts=2),
+            lambda: _fetch_text(
+                _cors_dev_page_request(target),
+                timeout,
+                attempts=1,
+                deadline=deadline,
+            ),
         ),
         (
             "Jina Reader",
-            lambda: _fetch_text(_jina_html_request(target), timeout, attempts=2),
+            lambda: _fetch_text(
+                _jina_html_request(target),
+                timeout,
+                attempts=1,
+                deadline=deadline,
+            ),
         ),
     )
     errors: list[str] = []
 
     for provider, fetch in providers:
         try:
-            products = parse_woo_category_html(fetch())
+            body = fetch()
+            products = parse_woo_category_html(body)
             if not products:
                 raise StockProxyError("The category page did not contain product cards")
+            _cache_put(cache_key, body)
             return products
+        except StockProxyTimeout:
+            raise
         except StockProxyError as exc:
             errors.append(f"{provider}: {exc}")
 
@@ -848,6 +1027,7 @@ def render_product_list_html(
 def build_handler(
     shop_origin: str,
     canonical_host: str = DEFAULT_CANONICAL_HOST,
+    budget_seconds: float = REQUEST_BUDGET_SECONDS,
 ) -> type[BaseHTTPRequestHandler]:
     class StockProxyHandler(BaseHTTPRequestHandler):
         server_version = "WatcheryStockProxy/1.0"
@@ -862,9 +1042,13 @@ def build_handler(
             self.wfile.write(payload)
 
         def _fail(self, label: str, exc: StockProxyError) -> None:
+            # A timeout is reported as 504 so the watch fails fast with a
+            # clear reason instead of hanging until changedetection.io gives
+            # up on the request.
+            status = 504 if isinstance(exc, StockProxyTimeout) else 502
             print(f"Stock proxy error for {label}: {exc}", file=sys.stderr)
             self._send(
-                502,
+                status,
                 f"stock proxy error: {exc}\n",
                 "text/plain; charset=utf-8",
             )
@@ -876,6 +1060,8 @@ def build_handler(
                 self._send(200, "ok\n", "text/plain; charset=utf-8")
                 return
 
+            deadline = _deadline(budget_seconds)
+
             match = re.fullmatch(r"/product/([^/]+)", path)
             if match:
                 handle = unquote(match.group(1))
@@ -884,6 +1070,7 @@ def build_handler(
                         shop_origin,
                         handle,
                         canonical_host=canonical_host,
+                        deadline=deadline,
                     )
                     metadata = parse_search_feed(feed, expected_handle=handle)
                     body = render_product_html(metadata)
@@ -898,7 +1085,7 @@ def build_handler(
                 host = unquote(match.group(1)).lower()
                 handle = unquote(match.group(2))
                 try:
-                    metadata = fetch_shopify_product(host, handle)
+                    metadata = fetch_shopify_product(host, handle, deadline=deadline)
                     body = render_product_html(metadata)
                 except StockProxyError as exc:
                     self._fail(f"{host}/{handle}", exc)
@@ -917,6 +1104,7 @@ def build_handler(
                         shop_origin,
                         query,
                         canonical_host=canonical_host,
+                        deadline=deadline,
                     )
                     if contains:
                         products = [
@@ -941,7 +1129,7 @@ def build_handler(
                 host = unquote(match.group(1)).lower()
                 subpath = unquote(match.group(2))
                 try:
-                    products = fetch_woo_category_page(host, subpath)
+                    products = fetch_woo_category_page(host, subpath, deadline=deadline)
                     body = render_product_list_html(f"{host} — {subpath}", products)
                 except StockProxyError as exc:
                     self._fail(f"{host}/{subpath}", exc)
@@ -966,6 +1154,15 @@ def main() -> int:
     parser.add_argument("--port", default=5055, type=int)
     parser.add_argument("--shop-origin", default=DEFAULT_SHOP_ORIGIN)
     parser.add_argument("--canonical-host", default=DEFAULT_CANONICAL_HOST)
+    parser.add_argument(
+        "--budget-seconds",
+        type=float,
+        default=REQUEST_BUDGET_SECONDS,
+        help=(
+            "Maximum time spent on upstream requests before the adapter answers "
+            "with an error. Keep this below changedetection.io's request timeout."
+        ),
+    )
     args = parser.parse_args()
 
     server = ThreadingHTTPServer(
@@ -973,6 +1170,7 @@ def main() -> int:
         build_handler(
             args.shop_origin.rstrip("/"),
             canonical_host=args.canonical_host,
+            budget_seconds=args.budget_seconds,
         ),
     )
     print(

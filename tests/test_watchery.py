@@ -35,6 +35,12 @@ from watchery_common import (  # noqa: E402
 )
 
 
+@pytest.fixture(autouse=True)
+def clear_stock_proxy_cache() -> None:
+    """Keep the adapter's response cache from leaking between tests."""
+    stock_proxy_module._cache_clear()
+
+
 def test_repository_configuration_is_valid() -> None:
     config = load_watch_config(ROOT / "config" / "watches.yml")
     watches = {watch["id"]: watch for watch in config["watches"]}
@@ -656,6 +662,158 @@ def test_shopify_host_and_handle_are_validated() -> None:
         stock_proxy_module.fetch_shopify_product("example.com", "../product")
 
 
+def test_fetch_stops_when_the_time_budget_is_gone() -> None:
+    request = stock_proxy_module.Request("https://example.com")
+
+    with pytest.raises(StockProxyError, match="time budget was exhausted"):
+        stock_proxy_module._fetch_text(
+            request,
+            timeout=30,
+            attempts=1,
+            deadline=stock_proxy_module.time.monotonic() - 1,
+        )
+
+
+def test_fetch_never_waits_longer_than_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timeouts: list[float] = []
+
+    class FakeResponse:
+        status = 200
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return b"ok"
+
+    def fake_urlopen(request: object, timeout: float) -> FakeResponse:
+        timeouts.append(timeout)
+        return FakeResponse()
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+
+    stock_proxy_module._fetch_text(
+        stock_proxy_module.Request("https://example.com"),
+        timeout=30,
+        attempts=1,
+        deadline=stock_proxy_module.time.monotonic() + 2,
+    )
+
+    assert timeouts
+    assert all(0 < value <= 2 for value in timeouts)
+
+
+def test_repeated_requests_are_served_from_the_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[object] = []
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.encode("utf-8")
+
+    def fake_urlopen(request: object, timeout: float) -> FakeResponse:
+        calls.append(request)
+        return FakeResponse(SAMPLE_SHOPKIT_FEED)
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+
+    first = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+    second = stock_proxy_module.fetch_search_feed(
+        "https://ursinho-a-galope.shopk.it",
+        "example-product",
+    )
+
+    assert first == second == SAMPLE_SHOPKIT_FEED
+    assert len(calls) == 1
+
+
+def test_the_cache_expires(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[object] = []
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, body: str) -> None:
+            self.body = body
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, size: int = -1) -> bytes:
+            return self.body.encode("utf-8")
+
+    def fake_urlopen(request: object, timeout: float) -> FakeResponse:
+        calls.append(request)
+        return FakeResponse(SAMPLE_SHOPKIT_FEED)
+
+    monkeypatch.setattr(stock_proxy_module, "urlopen", fake_urlopen)
+    monkeypatch.setattr(stock_proxy_module, "CACHE_TTL_SECONDS", 0.0)
+
+    for _ in range(2):
+        stock_proxy_module.fetch_search_feed(
+            "https://ursinho-a-galope.shopk.it",
+            "example-product",
+        )
+
+    assert len(calls) == 2
+
+
+def test_the_adapter_answers_with_a_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    import threading
+
+    def timeout_fetch(*_args: object, **_kwargs: object) -> list[object]:
+        raise stock_proxy_module.StockProxyTimeout(
+            "The adapter time budget was exhausted before the answer was ready"
+        )
+
+    monkeypatch.setattr(stock_proxy_module, "fetch_woo_category_page", timeout_fetch)
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        stock_proxy_module.build_handler("https://example.com"),
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/woo/example.com/page/grimms"
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            urllib.request.urlopen(url, timeout=10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert excinfo.value.code == 504
+    assert "time budget was exhausted" in excinfo.value.read().decode("utf-8")
+
+
 def test_text_watch_payload_uses_content_filter() -> None:
     config = load_watch_config(ROOT / "config" / "watches.yml")
     watch = next(
@@ -902,6 +1060,83 @@ def test_prepare_datastore_pauses_restored_watches(tmp_path: Path) -> None:
     assert application["all_paused"] is False
     assert application["all_muted"] is False
     assert application["notification_urls"] == []
+
+
+def test_prepare_datastore_raises_the_request_timeout(tmp_path: Path) -> None:
+    datastore = tmp_path / "datastore"
+    datastore.mkdir(parents=True)
+    (datastore / "changedetection.json").write_text(
+        json.dumps(
+            {
+                "settings": {
+                    "application": {"all_muted": False},
+                    "requests": {"timeout": 45, "workers": 5},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    prepare_datastore(datastore)
+
+    settings = json.loads(
+        (datastore / "changedetection.json").read_text(encoding="utf-8")
+    )
+    requests_settings = settings["settings"]["requests"]
+    assert requests_settings["timeout"] == 90
+    assert requests_settings["workers"] == 5
+    assert settings["settings"]["application"]["all_muted"] is False
+
+
+def test_error_notification_names_the_run_and_last_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report_path = tmp_path / "run-report.json"
+    report_path.write_text(
+        json.dumps(
+            {
+                "watches": [
+                    {
+                        "id": "espaciodemita-grimms-category",
+                        "title": "El Espacio de Mita - Grimm's category",
+                        "url": "http://host.docker.internal:5055/woo/example",
+                        "error": "fetch: read timed out (read timeout=45)",
+                        "last_successful_check": 1797432695,
+                        "check_count": 8,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    sent: dict[str, object] = {}
+
+    def fake_send_both(
+        title: str, message: str, url: str | None = None, **_kwargs
+    ) -> None:
+        sent["title"] = title
+        sent["message"] = message
+        sent["url"] = url
+
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://github.com")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "standardkonstruktor/watchery")
+    monkeypatch.setenv("GITHUB_RUN_ID", "49824436608")
+    monkeypatch.setattr(send_notifications_module, "send_both", fake_send_both)
+
+    assert send_notifications_module.report_errors(report_path) is True
+
+    message = str(sent["message"])
+    assert (
+        "https://github.com/standardkonstruktor/watchery/actions/runs/49824436608"
+        in message
+    )
+    assert "El Espacio de Mita - Grimm's category" in message
+    assert "http://host.docker.internal:5055/woo/example" in message
+    assert "Last successful check:" in message
+    assert "Checks so far: 8" in message
+    assert sent["url"] == (
+        "https://github.com/standardkonstruktor/watchery/actions/runs/49824436608"
+    )
 
 
 def test_wait_report_includes_notification_delivery_error(

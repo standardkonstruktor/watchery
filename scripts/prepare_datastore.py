@@ -13,6 +13,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from watchery_common import write_json_atomic  # noqa: E402
 
+# changedetection.io gives up on a watch after this many seconds. The default
+# of 45 seconds is shorter than a slow retailer can need, so a slow shop would
+# fail the watch instead of retrying. The value is written before the
+# container starts, because the service reads its settings from disk then.
+CDIO_REQUEST_TIMEOUT_SECONDS = 90
+
 
 def prepare_datastore(datastore_path: Path) -> tuple[int, bool]:
     datastore_path.mkdir(parents=True, exist_ok=True)
@@ -44,12 +50,15 @@ def prepare_datastore(datastore_path: Path) -> tuple[int, bool]:
     settings_updated = False
     if settings_path.exists():
         settings = json.loads(settings_path.read_text(encoding="utf-8"))
-        application = settings.setdefault("settings", {}).setdefault("application", {})
+        sections = settings.setdefault("settings", {})
+        application = sections.setdefault("application", {})
         application["notification_urls"] = []
         application["notification_errors_urls"] = []
         application["all_paused"] = False
         application["all_muted"] = False
         application["notifications_paused"] = False
+        requests_settings = sections.setdefault("requests", {})
+        requests_settings["timeout"] = CDIO_REQUEST_TIMEOUT_SECONDS
         write_json_atomic(settings_path, settings)
         settings_updated = True
 

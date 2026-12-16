@@ -8,6 +8,8 @@ import hashlib
 import json
 import os
 import sys
+from datetime import datetime
+from datetime import timezone as timezone_module
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -189,9 +191,7 @@ def send_both(
                 f"https://discord.com/channels/{guild_id}/{channel_id}/{message_id}"
             )
         else:
-            print(
-                "Discord did not report a guild id, so no jump link is available"
-            )
+            print("Discord did not report a guild id, so no jump link is available")
 
     if "ntfy" in results:
         topic = _ntfy_topic(ntfy_raw)
@@ -205,6 +205,34 @@ def send_both(
         raise WatcheryError("; ".join(failures))
 
 
+def _run_url() -> str | None:
+    """Return the URL of the current GitHub Actions run, when it is known."""
+    server = os.environ.get("GITHUB_SERVER_URL", "").strip()
+    repository = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not server or not repository or not run_id:
+        return None
+    return f"{server.rstrip('/')}/{repository.strip('/')}/actions/runs/{run_id}"
+
+
+def _format_epoch(value: Any) -> str:
+    """Format an epoch timestamp in Dublin time."""
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return "unknown"
+    if seconds <= 0:
+        return "unknown"
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        timezone = ZoneInfo("Europe/Dublin")
+    except Exception:  # pragma: no cover - only without a timezone database
+        timezone = timezone_module.utc
+
+    return datetime.fromtimestamp(seconds, tz=timezone).strftime("%Y-%m-%d %H:%M:%S %Z")
+
 
 def report_errors(report_path: Path) -> bool:
     if not report_path.exists():
@@ -216,11 +244,22 @@ def report_errors(report_path: Path) -> bool:
         print("The run report contains no monitor errors")
         return False
 
-    lines = []
+    run_url = _run_url()
+    lines: list[str] = []
+    if run_url:
+        lines.append(f"Run: {run_url}")
     for watch in errors:
-        lines.append(f"- {watch.get('title') or watch.get('url')}: {watch['error']}")
+        lines.append(f"- {watch.get('title') or watch.get('url')}")
+        if watch.get("url"):
+            lines.append(f"  URL: {watch['url']}")
+        lines.append(f"  Error: {watch['error']}")
+        last_successful = watch.get("last_successful_check")
+        if last_successful:
+            lines.append(f"  Last successful check: {_format_epoch(last_successful)}")
+        if watch.get("check_count"):
+            lines.append(f"  Checks so far: {watch['check_count']}")
     message = "One or more watches failed:\n" + "\n".join(lines)
-    send_both("Watchery monitor error", message[:3200], None)
+    send_both("Watchery monitor error", message[:3200], run_url)
     return True
 
 
